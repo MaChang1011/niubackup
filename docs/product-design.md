@@ -275,9 +275,33 @@ PC 接收端 ──────────────────────�
 
 ### 14.4 服务端架构
 
-- **账户服务**：Spring Boot 单体（他的老本行，好维护）：REST 接口分五组——auth（注册/登录/刷新）、devices（登记/吊销、PC 公钥登记；登记即批准）、pc-login（扫码登录一次性票据：建票/轮询/手机批准）、license（查询/校验）、admin（后台页 + 操作审计）。PostgreSQL 存 §8 的表；令牌为不透明随机串、库存哈希（§13.7）
+- **账户服务**：Spring Boot 3.4.5 单体（他的老本行，好维护），代码在 `server/`，包 `cn.niubackup.server`。零 Web 框架依赖之外的臃肿：JdbcTemplate + 幂等 DDL 引导（`SchemaInit`，启动即建表，**无迁移器**——schema 变更只能在 `ALTER TABLE … ADD COLUMN IF NOT EXISTS` 方向追加）；口令 BCrypt，全部不透明令牌只存 SHA-256 哈希（§13.7）。REST 接口分六组，实现与定版口径逐一对应：
+  - **auth**（`AuthController`，`/api/auth`）：register（建号 + 同步生成 `networks` 行：`nb-<userId>-<8位随机>`，secret 为 16 字节 hex，永久 license 写入 `licenses`）/ login（发 refresh + access 双令牌）/ refresh / logout。
+  - **devices**（`DeviceController` + `DeviceUpsert`，`/api/devices`）：register / list / approve / revoke。**upsert 按 (user_id, device_uuid)**：命中未吊销行 → 原 device_id + 重签设备令牌（旧令牌即刻失效）；命中已吊销行 → 明确拒绝（不许靠重登录复活）；未命中且同 kind 恰有一台未吊销无-uuid 存量行 → 一次性归并绑 uuid（审计 `device_uuid_bind`）；否则新建。带 uuid 与不带 uuid 的请求各自独立成路径，旧客户端行为不变。
+  - **pc-login**（`PcLoginController`，`/api/pc-login/tickets`）：扫码一次性票据——PC 建票（票内封存该 PC 持久 device_uuid）→ 手机批准（按票内 uuid 走 devices upsert 同一套语义）→ PC 轮询**一次性**取回 payload（`account`、`user_id`、`pc_device_id`、`device_token`、`refresh_token`、`device_name`），取走或 2 分钟过期即焚毁 payload。票 secret 库存哈希。
+  - **client 自助面**（`ClientApiController`，`/api`）：health / provisioning（下发本账号组网配置：网络名、secret、公共节点地址与 secure-mode 公钥）/ license / license/validate / session-logs（POST 计数级会话日志，唯一允许双端上报的遥测，不含任何文件级数据）。
+  - **admin**（`AdminController`，`/api/admin` + 静态页 `static/admin/`）：login（管理员独立 BCrypt + 短时效 admin_tokens）/ users 与设备明细 / license 续期 / 用户禁启用 / 设备吊销 / overview 统计 / audit 流水；所有变更动作写 `admin_audit`（操作人、动作、目标、明细、时间）。
+  - **双连接器绑定**（`NiuServerApplication`）：主连接器默认 `127.0.0.1:18090`；`nb.mesh-addr` 非空时追加第二个 Tomcat connector 绑同端口的组网地址——**公网网卡从不绑定**。当前测试期 `SERVER_ADDRESS=0.0.0.0` 的公网明文暴露为挂账项（见 §14.8 清单①），上线收回。
+  - **错误口径**：全局 `{"error": code}`，code 表：`bad_request` / `unauthorized`（含令牌吊销，401）/ `forbidden`（跨账号访问资源，403）/ `not_found`（404）/ `conflict`（同名账号等，409）；不向客户端泄露堆栈与 SQL。
 - **公共节点**：独立 easytier-core 进程，裸启动 + `--relay-network-whitelist` 只放行产品网络名前缀 + 固定密钥对供客户端 secure mode 固定公钥；与账户服务同机不同进程，互不依赖（节点挂了不影响登录，后台挂了不影响已配对设备的组网发现之外的功能——备份的直连判定与传输不经账户服务）
 - **入口**：nginx 反代 + HTTPS（域名/证书为上线前置）；管理后台仅管理员账号 + 强密码 + 审计
+
+#### 服务端进程与端口拓扑（一期单机）
+
+```
+                      ┌─ public (未来域名+HTTPS) ─── nginx :443 ─┐
+                      │                                            │
+  ┌────────────────────┴──────────┐   ┌─────────────┐   ┌─────────┴────────┐
+  │ 账户服务 (systemd)             │   │ PostgreSQL   │   │ 公共 easytier 节点 │
+  │ 主连接器 127.0.0.1:18090       │──▶│ niubackup 库 │   │ 2.7.0            │
+  │ mesh 连接器 <mesh-addr>:18090 │   │ (宿主实例独立库) │   │ TCP+UDP 11011    │
+  │ /admin/ 静态后台 + /api/admin  │   └─────────────┘   │ relay 白名单 nb-*  │
+  └────────────────────────────────┘                     │ RPC 127.0.0.1:15889
+      与同机其他生产业务 (Spring Cloud 等) 互不占端口/不共库     └──────────────────┘
+```
+
+- 账户服务私有 JDK 21（`/opt/niubackup/jdk21`）+ 私有 Maven 构建树，`server.env`（0600）持 DB 口令；构建/部署在服务器侧完成，仓库不落秘密。
+- 公共节点 RPC portal 只绑 127.0.0.1，供运维查询本节点状态，不对客户端暴露。
 
 ### 14.5 核心时序
 
@@ -289,7 +313,16 @@ PC 接收端 ──────────────────────�
 ### 14.6 数据模型（要点）
 
 - PC SQLite `files`：path、size、sha256、mtime、device_id、backed_at、integrity（ok/suspect/missing）、thumb（相对路径可空）；`sessions`：本地会话流水
-- 服务端 PG：`users`、`devices`（含 pc_pubkey）、`licenses`、`session_logs`（计数级）、`pc_login_tickets`（扫码票据）、`admin_audit` —— 与 §8 一致，**无任何文件级表**
+- 服务端 PG（schema 由 `SchemaInit` 幂等引导，启动即建；**无任何文件级表**，与 §8 一致）：
+  - `users`：id、account（UNIQUE）、password_hash（BCrypt）、status（active/disabled）、created_at
+  - `auth_tokens`：user_id、token_hash（CHAR(64) SHA-256，UNIQUE）、kind（access/refresh）、expires_at、revoked；refresh 轮换即作废旧行
+  - `devices`：user_id、kind（phone/pc）、name、token_hash（UNIQUE，登记即批准 approved=true 为默认口径）、revoked、pc_pubkey、**device_uuid（部分 UNIQUE：(user_id, device_uuid) WHERE NOT NULL）**、last_seen_at
+  - `networks`：user_id PK（一号一网）、network_name（UNIQUE，`nb-<userId>-<suffix>`）、network_secret
+  - `licenses`：user_id PK、starts/expires、max_phones / max_pcs / quota_bytes（开放口径下永久、配额 0=不限）
+  - `session_logs`：user_id、device_id、ts、files_count、bytes、result——**计数级**，唯一允许客户端上报的遥测，无任何文件级字段
+  - `pc_login_tickets`：id、secret_hash、status（pending/approved/claimed/expired）、device_uuid、payload（一次性凭证，claimed/expired 即焚毁）、expires_at（2 分钟）
+  - `admins` / `admin_tokens` / `admin_audit`：管理员独立口令（BCrypt）、短时效哈希令牌、操作审计（人/动作/目标/明细/时间）
+- 不变式（写入 `SchemaInit` javadoc 并作为验收红线）：全库不存在文件名、内容哈希、路径列；`pc_login_tickets.payload` 是设计内的唯一例外（跨端交接的一次性凭证，2 分钟 TTL + 取走即焚）
 
 ### 14.7 协议 v2 消息表（在 v1 线格式上扩展，JSON 行 + 二进制体）
 
@@ -308,3 +341,12 @@ PC 接收端 ──────────────────────�
 - 一期单机部署（现有云服务器）：账户服务 + PG（复用现有实例的独立库）+ 公共节点 + nginx；全部 systemd 守护；备份对象只有 PG 的账号库（小 volume，每日导出）
 - 可用性：公共节点与账户服务解耦部署，单点故障只影响新注册/新配对，不影响已配对用户的发现与备份（发现依赖公共节点——其故障会使新直连建立变难，已有直连不受影响；多节点列 M5）
 - 安全清单（上线前逐项核）：公共节点白名单生效、secure mode 全员开启、后台强密码+审计、HTTPS、令牌哈希存储、PC 只监听组网地址、安装包签名（Win/macOS 证书列入成本项，M4c 前决策）
+- **上线前清单①（服务端网络暴露收回）**：当前测试期 `server.env` 里 `SERVER_ADDRESS=0.0.0.0` + iptables 放行使 18090 明文公网可达，属临时状态。收回动作二选一且必须与双端默认服务地址切换（裸 IP → 域名）同批落地：
+  - a（最小动作，现状即目标形态）：`server.env` 改回 `SERVER_ADDRESS=127.0.0.1`，`nb.mesh-addr=<组网地址>` 启用第二连接器，iptables 删放行规则；域名 + nginx HTTPS 作为后续升级项单独做，不阻塞收回
+  - b（一步到位）：域名 + nginx TLS 终止，`nb.mesh-addr` 同上；双端配置里服务地址改为 https://域名
+  - 验收：公网 18090 从外部不可达（从笔记本经代理端口探测超时），组网地址 18090 可达，/api/health 与 /admin/ 正常
+- **服务自身非功能**：
+  - 构建/部署：服务器侧 Maven（阿里云镜像，`deploy/maven-settings.xml`），**必须 `JAVA_HOME=/opt/niubackup/jdk21`**（宿主默认 JDK 跑不了 release 21）；fat jar + systemd unit（`deploy/` 内物料），换 jar 前备份为 `niubackup-server.jar.bak-<日期>-<事由>`，重启后验活（注册探针号或查 /admin/ 200）
+  - schema 变更纪律：只追加列/表（`IF NOT EXISTS` 方向），不改列类型不删列；动库前 `pg_dump` 到 `/opt/niubackup/db-backup-<日期>-<事由>.sql`
+  - 观测：结构化日志（`logging.level.cn.niubackup=INFO`）+ `/api/health` 探活 + `admin_audit` 审计流水；session_logs 提供按用户/设备的计数级会话轨迹，排障用它而非文件级数据
+  - 秘密纪律：DB 口令、网络 secret、后台口令一律只存在于 `server.env`（0600）与各端受保护存储；仓库/文档/聊天里只做哈希前缀比对

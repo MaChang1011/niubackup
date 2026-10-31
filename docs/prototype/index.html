@@ -423,6 +423,35 @@
 
       /* ============ 桌面样机 ============ */
       .desk-col{display:flex;flex-direction:column}
+
+      /* ============ 服务端（管理后台 / 拓扑） ============ */
+      .server-col{display:flex;flex-direction:column}
+      .adm-tbl{width:100%;border-collapse:collapse;font-size:12px}
+      .adm-tbl th{
+        text-align:left;font-size:10.5px;letter-spacing:.06em;color:var(--slate);font-weight:700;
+        padding:6px 10px;border-bottom:1px solid var(--line);white-space:nowrap;
+      }
+      .adm-tbl td{padding:7px 10px;border-bottom:1px solid var(--line);color:var(--ink-2);vertical-align:middle}
+      .adm-tbl tr:last-child td{border-bottom:none}
+      .adm-tbl .num{color:var(--ink);font-weight:700}
+      .tbl-acts{display:flex;gap:6px;flex-wrap:nowrap}
+      .tbl-acts .btn-xs{border-radius:7px;padding:3px 8px;font-size:10.5px;background:#fff;border:1px solid var(--line);color:var(--brand-700);font-weight:700}
+      .tbl-acts .btn-xs.danger{color:#B23B2A;border-color:#E4B4AB;background:#FBF1EF}
+      .dev-sub{margin:10px 0 0;background:var(--mist);border:1px dashed var(--line);border-radius:10px;padding:10px 12px}
+      .dev-sub .dev-title{font-size:11px;font-weight:700;color:var(--slate);margin-bottom:6px}
+      .topo{background:var(--brand-900);border-radius:14px;padding:22px 20px 18px;position:relative;overflow:hidden}
+      .topo pre{
+        margin:0;color:#BFE0E8;font-family:var(--font-num);font-size:11px;line-height:1.75;letter-spacing:0;
+        white-space:pre;overflow-x:auto;
+      }
+      .topo .tkey{margin-top:14px;display:flex;gap:8px;flex-wrap:wrap}
+      .topo .tk{display:inline-flex;align-items:center;gap:7px;font-size:11px;color:#9FC6D0;font-family:var(--font);font-weight:600}
+      .topo .tk i{width:11px;height:11px;border-radius:3px;flex:none}
+      .topo .tk.c-srv i{background:var(--brand-500)}
+      .topo .tk.c-pg i{background:#5E7E95}
+      .topo .tk.c-et i{background:#F07F13}
+      .topo .tk.c-nx i{background:#1E9E66}
+      .topo-note{margin-top:10px;font-size:12px;color:var(--page-ink2)}
       .win{
         background:#EDF3F4;border-radius:14px;overflow:hidden;color:var(--ink);
         box-shadow:var(--shadow-pop);border:1px solid #C9D6DB;font-size:13px;
@@ -1390,9 +1419,140 @@
         </div>
       </section>
 
-      <footer>
-        <span>牛备 NiuBackup · 界面设计稿 v1.5 · <span class="num">2026-10-31</span></span>
-        <span>评审点：配色 / 字标 / 手机四页结构 / 暂停与继续备份 / 自动组网与网络状态 / 文件库与记录分页 / 播放与照片预览 / 扫码登录与同账号自动组网 / 开源免费 · 无授权期限 / 桌面侧边栏与记录预览 —— 圈改后照定稿实现</span>
+      <!-- ===== 04 服务端：拓扑 + 管理后台 ===== -->
+      <section>
+        <div class="sec-head"><span class="sec-no">04</span><h2 class="sec-title">服务端 · 进程拓扑与管理后台</h2></div>
+        <p class="sec-desc">控制面只有一个常驻入口：账号服务（账户/设备/组网凭证/管理后台）+ PostgreSQL。备份数据流不经服务器——手机与 PC 经公共组网节点发现彼此后 p2p 直连传文件，服务器只在会话结束时收到一条<b>计数级</b>日志（文件数/字节数/结果），库中不存在任何文件级表。下图是一期单机的进程与端口分布；管理后台只做运维与账号管理，样式沿用同一套设计语言，不另起炉灶。</p>
+
+        <div class="server-col" style="gap:36px">
+          <!-- 拓扑 -->
+          <div>
+            <div class="topo">
+<pre>
+  用户设备（手机 / PC 客户端）
+     │ HTTPS · 控制面：注册 / 登录 / 设备登记 / 组网凭证 / 会话日志
+     ▼
+  ┌──────────────────────────────────────────────────────┐
+  │  nginx（域名 + HTTPS 终止 · 1 台）                    │
+  └──────────────┬───────────────────────┬───────────────┘
+                 │ /api /admin 反代       │ 组网数据面（非 HTTP）
+                 ▼                       ▼
+  ┌──────────────────────────┐   ┌────────────────────────────────┐
+  │ 账号服务（systemd · 1 台） │   │ 公共组网节点（easytier · 1 台）  │
+  │ 账户 / 设备 / 组网凭证      │   │ 只做设备发现与打洞，不传文件     │
+  │ 管理后台 / 会话计数日志     │   │ 白名单 = 所有用户专属组网        │
+  └────────────┬─────────────┘   └────────────────────────────────┘
+               │
+               ▼
+  ┌──────────────────────────┐
+  │ PostgreSQL（独立实例）     │   只存账户 / 设备 / 组网 / 计数日志
+  └──────────────────────────┘   文件与记录全部在用户 PC 本地
+
+  手机 ◄────── p2p 直连（专属组网内，加密隧道）──────► PC
+         文件传输 + 回放播放，全程不碰上方任何服务器
+</pre>
+              <div class="tkey">
+                <span class="tk c-srv"><i></i>账号服务（控制面）</span>
+                <span class="tk c-pg"><i></i>PostgreSQL</span>
+                <span class="tk c-et"><i></i>组网节点（发现/打洞）</span>
+                <span class="tk c-nx"><i></i>nginx（HTTPS 入口）</span>
+              </div>
+            </div>
+            <p class="topo-note"><b>边界就一句话：控制面只管「谁是谁」，数据面只在用户自己的设备之间。</b>公共组网节点挂了不影响已配对设备的文件传输（直连走各自的专属组网）；账号服务挂了只影响新的登录/注册，已入网设备的会话照常完成。备份流量零落服务器——这是隐私口径，也是容量规划口径：服务器容量只随账号数线性增长，与文件总量无关。</p>
+            <p class="caption" style="max-width:760px"><b>进程拓扑 · 一期单机</b> —— 四个进程：nginx、账号服务、公共组网节点、PostgreSQL，全部 systemd 守护，账号服务与管理后台同进程不拆。<span class="dec">刻意不做多副本：单账号服务 + 单 PG 的复杂度是「一台云主机」级别，与产品「开源免费、文件不上云」的定位匹配；水平扩展留到账号量级真正出现再说（届时先拆组网节点多副本，控制面无状态化天然可加机器）。</span></p>
+          </div>
+
+          <!-- 管理后台 -->
+          <div>
+            <div class="win" style="background:#F4F7F8">
+              <div class="titlebar"><span class="tl r"></span><span class="tl y"></span><span class="tl g"></span><span class="wt"><b>牛备 NiuBackup</b> · 管理后台 <span style="color:var(--slate);font-weight:500">/admin</span></span></div>
+              <div style="background:#fff;border-radius:12px;margin:14px;box-shadow:var(--shadow-card);border:1px solid var(--line);padding:16px 18px">
+                <div class="main-head" style="margin-bottom:12px">
+                  <div><h4 style="margin:0;font-size:15px;font-weight:900">总览</h4><span class="sub">今天 · 2026-10-31 · 管理员 <b class="num">ops</b> 登录</span></div>
+                  <span class="pill pill-ok"><span class="dot"></span>服务运行中 · 组网节点在线</span>
+                </div>
+                <div class="cards-3" style="grid-template-columns:repeat(4,1fr)">
+                  <div class="stat" style="padding:11px 13px"><div class="lab">注册用户</div><div class="num" style="font-size:20px;font-weight:800">128</div><div class="small">活跃 <b>96</b> · 停用 <b>2</b></div></div>
+                  <div class="stat" style="padding:11px 13px"><div class="lab">设备</div><div class="num" style="font-size:20px;font-weight:800">214</div><div class="small">手机 <b>132</b> · PC <b>82</b></div></div>
+                  <div class="stat" style="padding:11px 13px"><div class="lab">今日会话</div><div class="num" style="font-size:20px;font-weight:800">1,204</div><div class="small">失败 <b>3</b> · 仅计数，无文件明细</div></div>
+                  <div class="stat" style="padding:11px 13px"><div class="lab">今日流量</div><div class="num" style="font-size:20px;font-weight:800">412 GB</div><div class="small">组网内直连 · 0 字节过服务器</div></div>
+                </div>
+
+                <div style="display:flex;justify-content:space-between;align-items:center;margin-top:16px">
+                  <div style="font-size:12.5px;font-weight:900">账号与设备</div>
+                  <div style="display:flex;gap:8px;align-items:center">
+                    <span style="font-size:11.5px;color:var(--slate)">搜索</span>
+                    <div style="display:flex;align-items:center;gap:6px;background:var(--mist);border:1px solid var(--line);border-radius:8px;padding:5px 9px;font-size:11.5px;color:var(--slate)">
+                      <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="11" cy="11" r="6.5"/><path d="m16 16 4 4"/></svg>
+                      邮箱或网络名
+                    </div>
+                  </div>
+                </div>
+                <div style="overflow-x:auto;margin-top:8px">
+                  <table class="adm-tbl">
+                    <thead>
+                      <tr><th>#</th><th>账号</th><th>状态</th><th>专属网络</th><th>设备</th><th>注册于</th><th>操作</th></tr>
+                    </thead>
+                    <tbody>
+                      <tr>
+                        <td class="num">4</td><td>shouji@niubackup.test</td>
+                        <td><span class="badge b-ok">active</span></td>
+                        <td class="num" style="font-size:11px">nb-4-a83f</td><td class="num">手机 1 · PC 1</td><td class="num" style="font-size:11px">10-01</td>
+                        <td><div class="tbl-acts"><span class="btn-xs">设备</span><span class="btn-xs">停用</span></div></td>
+                      </tr>
+                      <tr>
+                        <td class="num">5</td><td>ops@niubackup.test</td>
+                        <td><span class="badge b-ok">active</span></td>
+                        <td class="num" style="font-size:11px">nb-5-c19d</td><td class="num">手机 2 · PC 1</td><td class="num" style="font-size:11px">10-03</td>
+                        <td><div class="tbl-acts"><span class="btn-xs">设备</span><span class="btn-xs">停用</span></div></td>
+                      </tr>
+                      <tr>
+                        <td class="num">9</td><td>dev@niubackup.test</td>
+                        <td><span class="badge b-pause">disabled</span></td>
+                        <td class="num" style="font-size:11px">nb-9-7e02</td><td class="num">手机 1 · PC 0</td><td class="num" style="font-size:11px">10-11</td>
+                        <td><div class="tbl-acts"><span class="btn-xs">设备</span><span class="btn-xs">恢复</span></div></td>
+                      </tr>
+                      <tr>
+                        <td class="num">10</td><td>lin@niubackup.test</td>
+                        <td><span class="badge b-ok">active</span></td>
+                        <td class="num" style="font-size:11px">nb-10-b47a</td><td class="num">手机 1 · PC 2</td><td class="num" style="font-size:11px">10-14</td>
+                        <td><div class="tbl-acts">
+                          <span class="btn-xs">设备</span>
+                          <div class="dev-sub" style="flex:1;min-width:220px">
+                            <div class="dev-title">账号 #10 的已登记设备（点「设备」展开）</div>
+                            <table class="adm-tbl" style="font-size:11px">
+                              <tr><td class="num">#40</td><td>手机 · <b style="color:var(--ink)">OnePlus</b></td><td class="num" style="font-size:10.5px">uuid 9f2c…</td><td><span class="badge b-pc">有公钥</span></td><td class="num" style="font-size:10.5px">今天 09:41</td><td><span class="btn-xs danger" style="font-size:10px;padding:2px 7px">吊销</span></td></tr>
+                              <tr><td class="num">#41</td><td>PC · <b style="color:var(--ink)">laptop</b></td><td class="num" style="font-size:10.5px">uuid 3ab1…</td><td><span class="badge b-pc">有公钥</span></td><td class="num" style="font-size:10.5px">今天 09:02</td><td><span class="btn-xs danger" style="font-size:10px;padding:2px 7px">吊销</span></td></tr>
+                            </table>
+                          </div>
+                        </div></td>
+                      </tr>
+                    </tbody>
+                  </table>
+                </div>
+
+                <div style="font-size:12.5px;font-weight:900;margin-top:18px">操作审计（只读 · 全量留痕）</div>
+                <div style="overflow-x:auto;margin-top:8px">
+                  <table class="adm-tbl">
+                    <thead><tr><th>时间</th><th>操作人</th><th>动作</th><th>对象</th><th>说明</th></tr></thead>
+                    <tbody>
+                      <tr><td class="num" style="font-size:11px">今天 10:12</td><td>ops</td><td><span class="badge b-ok">approve-device</span></td><td class="num">设备 #42</td><td style="font-size:11px">新设备登记 · 同账号自动批准</td></tr>
+                      <tr><td class="num" style="font-size:11px">今天 09:58</td><td>ops</td><td><span class="badge b-wait">disable-user</span></td><td class="num">账号 #9</td><td style="font-size:11px">用户申诉处理 · 冻结登录与组网</td></tr>
+                      <tr><td class="num" style="font-size:11px">昨天 22:40</td><td>system</td><td><span class="badge b-pc">session-log</span></td><td class="num">会话 #98231</td><td style="font-size:11px">计数级会话日志 · 128 文件 / 3.4 GB / 成功（无文件级数据）</td></tr>
+                      <tr><td class="num" style="font-size:11px">昨天 21:15</td><td>ops</td><td><span class="badge b-run">admin-login</span></td><td class="num">管理后台</td><td style="font-size:11px">登录成功 · 双因子通过</td></tr>
+                    </tbody>
+                  </table>
+                </div>
+              </div>
+            </div>
+            <p class="caption" style="max-width:760px"><b>管理后台 · 单页三段式（总览 / 账号设备 / 审计）</b> —— 给运维与账号管理员用，不面向最终用户，所以克制：顶上一行总览数字（含「今日流量」与「0 字节过服务器」两个口径，让运维一眼确认数据面没走漏），中段账号表格带可展开的设备子表（设备有 uuid 尾号 + 公钥登记标记 + 吊销操作），底部审计全量只读。<span class="dec">三个设计决定：①「吊销设备」是最常用动作——设备丢失/被盗时断其组网与登录，二次确认即生效；②审计只读且不可删，登录与任何账号/设备变更必留痕；③后台与账号服务同进程部署，入口收敛在 nginx 之后并单独限流（管理入口与用户 API 不同路径、不同限流档），上线前强密码 + 登录告警。表格不追求好看，对齐、密度、可操作优先。</span></p>
+          </div>
+        </div>
+      </section>
+
+            <footer>
+        <span>牛备 NiuBackup · 界面设计稿 v1.6 · <span class="num">2026-10-31</span></span>
+        <span>评审点：配色 / 字标 / 手机四页结构 / 暂停与继续备份 / 自动组网与网络状态 / 文件库与记录分页 / 播放与照片预览 / 扫码登录与同账号自动组网 / 开源免费 · 无授权期限 / 桌面侧边栏与记录预览 / 服务端进程拓扑与管理后台 —— 圈改后照定稿实现</span>
       </footer>
     </div>
   </body>
