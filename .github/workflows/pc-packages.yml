@@ -67,8 +67,8 @@ jobs:
         run: |
           mkdir -p out-pc out-sender
           javac -cp "lib/sqlite-jdbc-3.47.1.0.jar:lib/slf4j-api-2.0.16.jar" \
-            -d out-pc receiver/BackupReceiver.java receiver/NiuPcApp.java
-          javac -d out-sender sender/BackupSender.java
+            -d out-pc receiver/BackupReceiver.java receiver/AccountLink.java receiver/MeshSidecar.java receiver/ControlApi.java archive/NiuPcApp.java lib/java/Wire.java lib/java/Hash.java lib/java/MiniJson.java
+          javac -d out-sender sender/BackupSender.java lib/java/Wire.java lib/java/Hash.java lib/java/MiniJson.java
           (cd out-pc && jar --create --file ../stage/niubackup-pc.jar --main-class NiuPcApp .)
           (cd out-sender && jar --create --file ../stage/niubackup-sender.jar --main-class BackupSender .)
           cp lib/sqlite-jdbc-3.47.1.0.jar lib/slf4j-api-2.0.16.jar stage/

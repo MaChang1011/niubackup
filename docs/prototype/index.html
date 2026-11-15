@@ -220,6 +220,24 @@
       .prog.brand i{background:var(--brand-500)}
       .prog.paused i{background:var(--slate)}
       .prog.storage i{background:linear-gradient(90deg,var(--brand-600),var(--brand-500))}
+
+      /* 实时备份进度（桌面端 · 概览页顶部横幅） */
+      .bprog{background:#fff;border:1px solid var(--line);border-radius:var(--r-card);box-shadow:var(--shadow-card);padding:14px 16px}
+      .bprog.idle{background:var(--mist);border-style:dashed;box-shadow:none}
+      .bprog-top{display:flex;align-items:center;gap:12px;margin-bottom:12px}
+      .bprog-ic{width:38px;height:38px;border-radius:10px;background:var(--ok-bg);color:var(--ok);display:grid;place-items:center;flex:none}
+      .bprog-ic svg{width:19px;height:19px}
+      .bprog.idle .bprog-ic{background:var(--slate-bg);color:var(--slate)}
+      .bprog-meta{flex:1;min-width:0}
+      .bprog-meta b{font-size:13.5px;font-weight:800}
+      .bprog-meta span{display:block;font-size:11.5px;color:var(--slate);font-family:var(--font-num)}
+      .bprog-file{display:flex;align-items:center;gap:10px;padding:9px 12px;background:var(--mist);border:1px solid var(--line);border-radius:10px;margin-top:10px}
+      .bprog-file .ficon{width:32px;height:32px;border-radius:8px;background:var(--brand-50);color:var(--brand-700);display:grid;place-items:center;flex:none}
+      .bprog-file .ficon svg{width:16px;height:16px}
+      .bprog-file .fmeta{flex:1;min-width:0}
+      .bprog-file .fname{font-size:12.5px;font-weight:700;font-family:var(--font-num);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+      .bprog-file .fsub{font-size:11px;color:var(--slate);font-family:var(--font-num);margin-top:2px;display:flex;gap:10px}
+      .bprog-file .fspeed{font-size:11.5px;color:var(--brand-700);font-weight:700;font-family:var(--font-num);flex:none;min-width:64px;text-align:right}
       .log{font-family:var(--font-num);font-size:10.5px;line-height:1.75;color:var(--slate);letter-spacing:.01em}
       .log b{color:var(--ink-2);font-weight:600}
       .log .ok{color:var(--ok);font-weight:700}
@@ -620,7 +638,7 @@
             </div>
             <p class="mast-sub">手机照片与文件，经私有组网直连备份到自己电脑的产品。这一稿先定视觉语言，再给手机端与桌面端的样机——<b>本页全部为静态样机，无真实功能</b>，确认方向后再照此写代码。本轮修订五点：备份新增<b>暂停 / 继续</b>，组网改为<b>全自动</b>、界面只显示网络状态，文件库与记录改为<b>分页加载</b>，新增<b>扫码登录</b>——手机已登录时扫电脑端二维码即可登录电脑，<b>同账号设备自动组同一网络</b>、无需再填网络参数或手动配对；并<b>取消授权期限</b>——产品<b>开源免费</b>，注册即永久可用，不设试用与到期。</p>
           </div>
-          <span class="draft-tag"><span class="dot"></span>设计稿 v1.5 · 开源免费 · 无授权期限 / 扫码登录 / 同账号自动组网 / 分页 / 暂停 / 自动组网</span>
+          <span class="draft-tag"><span class="dot"></span>设计稿 v1.7 · 开源免费 · 无授权期限 / 扫码登录 / 同账号自动组网 / 分页 / 暂停 / 自动组网 / 照片智能</span>
         </div>
       </header>
 
@@ -720,7 +738,7 @@
           <p class="hint">四个状态色在手机徽标、桌面表格、日志里含义完全一致，用户只需要学一次。</p>
           <div class="status-grid">
             <div class="status-cell"><span class="badge b-ok"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3.4" stroke-linecap="round" stroke-linejoin="round"><path d="M4 12.5 9.5 18 20 6.5"/></svg>已备份</span><div><div class="st-name">已备份 · 绿 <span class="num">#1E9E66</span></div><p>文件已在 PC 上落盘且完整性校验通过，凭签收回执可安全删本地。</p></div></div>
-            <div class="status-cell"><span class="badge b-run">备份中 62%</span><div><div class="st-name">备份中 · 蓝 <span class="num">#2470D8</span></div><p>正在传输或校验。蓝色专属「进行中」，与品牌青蓝刻意区分，避免误读为可点击。</p></div></div>
+            <div class="status-cell"><span class="badge b-run">备份中 62%</span><div><div class="st-name">备份中 · 蓝 <span class="num">#2470D8</span></div><p>正在传输或校验，百分比为当前文件进度。蓝色专属「进行中」，与品牌青蓝刻意区分，避免误读为可点击。</p></div></div>
             <div class="status-cell"><span class="badge b-wait">等待直连</span><div><div class="st-name">等待直连 · 琥珀 <span class="num">#C77400</span></div><p>组网已通但尚未打洞成功。牛备只走直连、不经中转，所以这是一个需要等待（或换网络）的状态，而非错误。</p></div></div>
             <div class="status-cell"><span class="badge b-pc">仅 PC 有</span><div><div class="st-name">仅 PC 有 · 石板灰 <span class="num">#64798A</span></div><p>本地已删除、只剩 PC 副本。用中性灰而非警示色——这是正常状态，不是丢失。</p></div></div>
             <div class="status-cell"><span class="badge b-pause">已暂停 62%</span><div><div class="st-name">已暂停 · 石板灰 <span class="num">#64798A</span></div><p>用户主动暂停备份：传输真的停下，当前文件断点与已签回执都保留，点「继续备份」从断点续传。同样用中性灰——既不是错误，也不是还在传。</p></div></div>
@@ -790,7 +808,8 @@
                     <span class="num" style="font-size:11.5px;color:var(--slate)">1.18 / 1.90 GB</span>
                   </div>
                   <div class="prog"><i style="width:62%"></i></div>
-                  <div style="font-size:11.5px;color:var(--slate);margin-top:7px"><span class="num">8.4 MB/s</span> · 剩余约 3 分钟</div>
+                  <div style="font-size:11.5px;color:var(--slate);margin-top:7px"><span class="num">8.4 MB/s</span> · 当前文件剩余约 1 分钟</div>
+                  <div style="font-size:11px;color:var(--slate);margin-top:4px">62% 是当前文件 IMG_2041.mp4 的进度，换文件后重新计算，不累计整批</div>
                   <div style="display:flex;gap:8px;margin-top:10px">
                     <span class="btn btn-ghost" style="flex:1;padding:10px;font-size:13px"><svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><rect x="6.5" y="5.5" width="4" height="13" rx="1.2"/><rect x="13.5" y="5.5" width="4" height="13" rx="1.2"/></svg>暂停备份</span>
                     <span class="btn" style="padding:10px 14px;font-size:13px;color:#B3402E;background:#F9ECE9">取消备份</span>
@@ -820,7 +839,7 @@
                 <div class="tab"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"><circle cx="12" cy="8.2" r="3.6"/><path d="M5 19.6c1.4-3 4-4.4 7-4.4s5.6 1.4 7 4.4"/></svg>我的<span class="tdot"></span></div>
               </nav>
             </div></div>
-            <p class="caption"><b>备份页 · 备份中</b> —— 首屏即答案：网络状态药丸常驻标题栏，连接质量（直连/等待直连）不用点进日志才知道。<span class="dec">「暂停备份」是进度卡下方的全宽大按钮，与「取消备份」并排分开：暂停 = 停在安全点保留断点，取消 = 放弃本次。不跳页、不弹窗；日志只保留最近几行人话，完整日志在记录页。</span></p>
+            <p class="caption"><b>备份页 · 备份中</b> —— 首屏即答案：网络状态药丸常驻标题栏，连接质量（直连/等待直连）不用点进日志才知道。<span class="dec">「暂停备份」是进度卡下方的全宽大按钮，与「取消备份」并排分开：暂停 = 停在安全点保留断点，取消 = 放弃本次。不跳页、不弹窗；日志只保留最近几行人话，完整日志在记录页。</span><span class="dec">后台保活（新增）：自动备份开关下方加两行可点小字——一行是电池优化状态（未豁免时点进系统申请豁免，开开关的那一刻也会弹一次申请框），一行是国产 ROM 的「自启动 / 后台运行」设置直达；手机重启后由开机接收器按开关状态自动恢复自动备份排期，不再须先打开一次 App 才恢复。</span><span class="dec">进度口径：进度卡的百分比和进度条只表示当前正在传的文件，换文件后重新计算；文件库瓷砖上的「备份中 x%」也是该文件自身的百分比，不是整批进度。</span></p>
           </div>
 
           <!-- ===== 手机 1b：备份 · 已暂停 ===== -->
@@ -923,7 +942,7 @@
                 <div class="tab"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"><circle cx="12" cy="8.2" r="3.6"/><path d="M5 19.6c1.4-3 4-4.4 7-4.4s5.6 1.4 7 4.4"/></svg>我的<span class="tdot"></span></div>
               </nav>
             </div></div>
-            <p class="caption"><b>文件库 · 选择模式（已分页）</b> —— 长按进入选择，顶栏原地切换为「已选 N 项 + 释放空间」，橙色按钮只在此出现。<span class="dec">网格下方新增分页器：每页 48 项、共 131 页，只渲染当前页的缩略图，翻页才向本地索引取下一页，6,269 项不再一次性铺满；切换「全部 / 照片 / 视频 / 未备份」筛选后回到第 1 页，跨页选择保留已选计数。每块瓷砖左下角常驻状态徽标；「仅 PC 有」的瓷砖压暗并盖显示器标记。释放空间前有一道校验说明卡，删文件这件事必须显得郑重。</span></p>
+            <p class="caption"><b>文件库 · 选择模式（已分页）</b> —— 长按进入选择，顶栏原地切换为「已选 N 项 + 释放空间」，橙色按钮只在此出现。<span class="dec">网格下方新增分页器：每页 48 项、共 131 页，只渲染当前页的缩略图，翻页才向本地索引取下一页，6,269 项不再一次性铺满；切换「全部 / 照片 / 视频 / 未备份」筛选后回到第 1 页，跨页选择保留已选计数。每块瓷砖左下角常驻状态徽标；「仅 PC 有」的瓷砖压暗并盖显示器标记。释放空间前有一道校验说明卡，删文件这件事必须显得郑重。</span><span class="dec">瓷砖上的「备份中 x%」是该文件自身的单文件进度。</span></p>
           </div>
 
           <!-- ===== 手机 3：记录 ===== -->
@@ -1206,6 +1225,29 @@
                   <div><h4>概览</h4><span class="sub">10月31日 · 星期六</span></div>
                   <span class="pill pill-ok"><span class="dot"></span>接收服务运行中</span>
                 </div>
+                <!-- 实时备份进度 · 进行中态（默认演示） -->
+                <div class="bprog" aria-live="polite">
+                  <div class="bprog-top">
+                    <div class="bprog-ic"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 14.5 9.5 19 20 6.5"/></svg></div>
+                    <div class="bprog-meta">
+                      <b>正在备份</b>
+                      <span>OnePlus PJA110 · 直连 p2p</span>
+                    </div>
+                  </div>
+                  <div class="bprog-file" style="display:block">
+                    <div style="display:flex;align-items:center;gap:10px">
+                      <div class="ficon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><rect x="4" y="4" width="16" height="16" rx="3"/><circle cx="9.5" cy="9.5" r="1.5"/><path d="m4 16 4.5-4.5L12 15l2.5-2.5L20 17.5"/></svg></div>
+                      <div class="fmeta">
+                        <div class="fname">DCIM/Camera/VID_20261031_091742.mp4</div>
+                        <div class="fsub"><span>已传 112.4 / 286.0 MB · 39%</span></div>
+                      </div>
+                      <div class="fspeed">3.4 MB/s</div>
+                    </div>
+                    <div class="prog" style="margin-top:8px"><i style="width:39%"></i></div>
+                    <div style="font-size:11px;color:var(--slate);margin-top:7px">单文件进度 · 换到下一个文件时重新计算，不累计整批</div>
+                  </div>
+                </div>
+
                 <div class="banner">
                   <span class="bic"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"><rect x="7" y="3" width="10" height="18" rx="2.4"/><path d="M12 8v4M10 10h4"/></svg></span>
                   <div class="bt"><b>新手机已自动加入同一网络</b><p><span class="num">未命名手机 · 10.99.0.5</span> 已用同一账号扫码登录，自动与这台电脑同网，现在即可发起备份，无需批准。</p></div>
@@ -1235,6 +1277,7 @@
             </div>
           </div>
           <p class="caption" style="max-width:760px"><b>主窗口 · 概览页</b> —— 打开软件三秒内要回答三件事：服务活着吗、组网通吗、盘还够吗。账户卡只写「开源免费 · 永久可用」，不再有授权期限这一问。同账号新设备自动入网的提示条置于内容最上方：只告知、不拦截，用户点「查看设备」确认一眼即可，不再有待批准这类需要动手处理的事。<span class="dec">存储条在 80% 前是青蓝、之后转橙，颜色本身就是提醒，不再另发通知。</span></p>
+          <p class="caption" style="max-width:760px"><b>实时备份进度横幅（概览页最上方 · 仅单文件进度）</b> —— 备份进行中默认展开：顶部只写「正在备份」+ 设备名 + 直连标识，不写轮次、不写已传文件数、不设整体进度条；下方只有一张「当前文件」卡片，展示正在传的那个文件的相对路径、已传字节/总字节、单文件百分比、单文件进度条、瞬时速率。百分比只表示当前文件，换文件时重新计算，续传时从断点字节起算；已传 / 跳过 / 失败计数不在进行中显示，只在会话结束后的「最近会话」里汇总。<span class="dec">无备份会话时横幅收成单行灰底虚线「当前无备份会话 · 等待手机发起」，点击可展开看历史会话（同下方「最近会话」列表）；不做进度条抖动动画，只按 /progress 轮询 1.5 s 一次刷新——进度是数据驱动而非帧驱动，避免 Tauri 端频繁重绘。</span></p>
         </div>
 
         <div class="desk-2col">
@@ -1550,9 +1593,325 @@
         </div>
       </section>
 
+      <!-- ================= 05 照片智能 ================= -->
+      <section>
+        <div class="sec-head"><span class="sec-no">05</span><h2 class="sec-title">照片智能 · 地点 / 文字 / 人物</h2></div>
+        <p class="sec-desc">备份完成之后，PC 在本地离线分析已备份的照片，分三期：<b>一期</b>读 EXIF 元数据（拍摄时间、GPS 坐标、设备）；<b>二期</b> OCR 识别照片中的文字并建全文索引；<b>三期</b>人脸检测与按人聚类。全部计算与结果只存在用户自己的 PC 上——服务端不接收、不保存任何分析结果（守设计 §9）；桌面端经控制 API 读、手机经直连读 PC，手机自己不做分析、不耗电。分析是备份的下游：排队补跑、失败不阻塞备份，更不影响「已备份可删原件」的判定。详细设计见 <span class="num">docs/photo-intelligence-design.md</span>。</p>
+
+        <!-- ===== 桌面：图库页 ===== -->
+        <div class="desk-col">
+          <div class="win">
+            <div class="titlebar"><span class="tl r"></span><span class="tl y"></span><span class="tl g"></span><span class="wt"><b>牛备 NiuBackup</b> · 图库</span></div>
+            <div class="win-body">
+              <aside class="sidebar" style="width:158px">
+                <div class="wordmark">
+                  <div class="mark" style="width:34px;height:34px">
+                    <svg width="23" height="23" viewBox="0 0 48 48" fill="none" aria-hidden="true"><path d="M16.5 16.5C10 15.5 5.8 11 6.2 4.8" stroke="#fff" stroke-width="3.6" stroke-linecap="round"/><path d="M31.5 16.5C38 15.5 42.2 11 41.8 4.8" stroke="#fff" stroke-width="3.6" stroke-linecap="round"/><path d="M16.8 14.5h14.4l-1.7 14.6c-.5 4.4-2.7 7-5.5 7s-5-2.6-5.5-7L16.8 14.5Z" fill="#fff"/><path d="M20.2 19.2 24 15.8l3.8 3.4" stroke="#F07F13" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"/><circle cx="20.6" cy="24.6" r="1.7" fill="#0A4757"/><circle cx="27.4" cy="24.6" r="1.7" fill="#0A4757"/></svg>
+                  </div>
+                  <div><div class="wm-cn">牛备</div><div class="wm-en">NIUBACKUP</div></div>
+                </div>
+                <div class="nav-item"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M4 11.2 12 4l8 7.2"/><path d="M6.2 9.8V20h11.6V9.8"/></svg>概览</div>
+                <div class="nav-item"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"><rect x="7" y="2.8" width="10" height="18.4" rx="2.4"/><path d="M10.8 18h2.4"/></svg>设备<span class="cnt">1</span></div>
+                <div class="nav-item"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"><rect x="3" y="7" width="18" height="10" rx="2.2"/><circle cx="17" cy="12" r="1.3" fill="currentColor" stroke="none"/><path d="M6.5 12h5"/></svg>存储</div>
+                <div class="nav-item"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"><path d="M8 6h12M8 12h12M8 18h12"/><circle cx="4" cy="6" r="1.15" fill="currentColor" stroke="none"/><circle cx="4" cy="12" r="1.15" fill="currentColor" stroke="none"/><circle cx="4" cy="18" r="1.15" fill="currentColor" stroke="none"/></svg>备份记录</div>
+                <div class="nav-item on"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><rect x="4" y="4" width="7" height="7" rx="1.8"/><rect x="13" y="4" width="7" height="7" rx="1.8"/><rect x="4" y="13" width="7" height="7" rx="1.8"/><rect x="13" y="13" width="7" height="7" rx="1.8"/></svg>图库</div>
+                <div class="nav-item"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M5 5.5 10 10l-5 4.5M12.5 18.5H19"/></svg>日志</div>
+                <div class="nav-item"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3.2"/><path d="M12 2.8v3M12 18.2v3M2.8 12h3M18.2 12h3M5.5 5.5l2.1 2.1M16.4 16.4l2.1 2.1M18.5 5.5l-2.1 2.1M7.6 16.4l-2.1 2.1"/></svg>设置</div>
+                <div class="side-user">
+                  <div class="em num">machang1011@qq.com</div>
+                  <div class="lc">开源免费 · 永久可用</div>
+                </div>
+              </aside>
+              <div class="main">
+                <div class="main-head">
+                  <div><h4>图库</h4><span class="sub">全部来自本机分析 · 服务端不保存</span></div>
+                  <span class="pill pill-ok"><span class="dot"></span>智能分析运行中 · 待分析 32</span>
+                </div>
+                <div style="display:flex;gap:10px;align-items:center;margin-bottom:12px">
+                  <div class="field" style="flex:1;display:flex;align-items:center;gap:8px;color:var(--slate)"><svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="11" cy="11" r="6.5"/><path d="m16 16 4.5 4.5"/></svg><span style="font-size:12.5px">搜文件名，或照片中的文字…（试试「发票」「会议纪要」）</span></div>
+                  <div class="chips"><span class="chip on">全部</span><span class="chip">有位置</span><span class="chip">含文字</span><span class="chip">有人物</span></div>
+                </div>
+                <div style="display:grid;grid-template-columns:172px 1fr;gap:14px">
+                  <div>
+                    <div class="lab" style="margin-bottom:8px">人物</div>
+                    <div style="display:flex;flex-direction:column;gap:8px;margin-bottom:16px">
+                      <span style="display:flex;align-items:center;gap:8px;font-size:12px"><span class="avatar" style="width:26px;height:26px;border-radius:50%;background:var(--brand-600);color:#fff;display:inline-flex;align-items:center;justify-content:center;font-size:11px;flex:none">妈</span>妈妈<b class="num" style="color:var(--slate);font-weight:600">486</b></span>
+                      <span style="display:flex;align-items:center;gap:8px;font-size:12px"><span class="avatar" style="width:26px;height:26px;border-radius:50%;background:#B7791F;color:#fff;display:inline-flex;align-items:center;justify-content:center;font-size:11px;flex:none">宝</span>宝宝<b class="num" style="color:var(--slate);font-weight:600">352</b></span>
+                      <span style="display:flex;align-items:center;gap:8px;font-size:12px"><span class="avatar" style="width:26px;height:26px;border-radius:50%;background:#5B7C99;color:#fff;display:inline-flex;align-items:center;justify-content:center;font-size:11px;flex:none">?</span>未命名 3<b class="num" style="color:var(--slate);font-weight:600">128</b></span>
+                      <span style="font-size:11.5px;color:var(--brand-600);font-weight:600">全部人物 ›</span>
+                    </div>
+                    <div class="lab" style="margin-bottom:8px">位置（一期仅坐标）</div>
+                    <div style="display:flex;flex-direction:column;gap:6px;font-size:12px;color:var(--ink-2)">
+                      <span>有位置信息 <b class="num" style="color:var(--ink)">1,204</b></span>
+                      <span>无位置信息 <b class="num" style="color:var(--ink)">4,008</b></span>
+                      <span style="font-size:11px;color:var(--slate);line-height:1.5">地名与地图暂不做：反查要联网、国内地图坐标系还需纠偏，见设计稿 §3。</span>
+                    </div>
+                  </div>
+                  <div>
+                    <div class="day-label" style="margin-bottom:8px">2026 年 10 月</div>
+                    <div class="grid-photos" style="grid-template-columns:repeat(4,1fr)">
+                      <div class="tile"><div class="fillbg g1"></div><span class="glyph">IMG</span><span class="badge b-ok">有位置</span></div>
+                      <div class="tile"><div class="fillbg g2"></div><span class="glyph">IMG</span><span class="badge b-ok">含文字</span></div>
+                      <div class="tile"><div class="fillbg g3"></div><span class="glyph">IMG</span><span class="badge b-ok">2 张脸</span></div>
+                      <div class="tile"><div class="fillbg g4"></div><span class="glyph">IMG</span></div>
+                      <div class="tile"><div class="fillbg g5"></div><span class="glyph">IMG</span><span class="badge b-ok">有位置 · 含文字</span></div>
+                      <div class="tile"><div class="fillbg g6"></div><span class="glyph">IMG</span><span class="badge b-ok">1 张脸</span></div>
+                      <div class="tile"><div class="fillbg g7"></div><span class="glyph">IMG</span></div>
+                      <div class="tile"><div class="fillbg g8"></div><span class="glyph">IMG</span><span class="badge b-ok">有位置</span></div>
+                    </div>
+                    <div style="font-size:11.5px;color:var(--slate);margin-top:10px">按<b style="color:var(--ink-2)">拍摄时间</b>分组（不是备份时间）· 每页 48 张 · 共 <span class="num">5,212</span> 张</div>
+                  </div>
+                </div>
+              </div>
+            </div>
+          </div>
+          <p class="caption" style="max-width:760px"><b>桌面端 · 图库页（新增第七个导航项）</b> —— 与「备份记录」分工：记录页回答「备没备上」，图库页回答「拍了什么、去哪找」。搜索框一次查两处：文件名走记录库、照片文字走本机 OCR 全文索引，命中文字的结果在详情里高亮出处。<span class="dec">网格角标只放三类分析结论（有位置 / 含文字 / N 张脸），数据来自记录接口增补字段，不带坐标明细——列表层不暴露精确位置，点进详情才显示。</span><span class="dec">左侧「人物」只列前三组 + 张数，命名是用户在详情/人物页里做的，产品不猜身份。</span></p>
+        </div>
+
+        <!-- ===== 桌面：照片详情 ===== -->
+        <div class="desk-col">
+          <div class="win">
+            <div class="titlebar"><span class="tl r"></span><span class="tl y"></span><span class="tl g"></span><span class="wt"><b>牛备 NiuBackup</b> · 照片详情</span></div>
+            <div class="win-body">
+              <div class="main" style="width:100%">
+                <div class="main-head">
+                  <div><h4 style="font-size:14px">IMG_20261031_091733.jpg</h4><span class="sub">DCIM/Camera · 已备份 · 完整性校验通过</span></div>
+                  <span class="btn btn-ghost btn-sm">‹ 返回图库</span>
+                </div>
+                <div style="display:grid;grid-template-columns:1.25fr 1fr;gap:14px">
+                  <div style="position:relative;border-radius:12px;overflow:hidden;min-height:300px" class="fillbg g1">
+                    <div style="position:absolute;left:56%;top:16%;width:64px;height:64px;border:2px solid #fff;border-radius:10px;box-shadow:0 0 0 2px rgba(10,71,87,.35)"></div>
+                    <div style="position:absolute;left:24%;top:22%;width:52px;height:52px;border:2px solid #fff;border-radius:10px;box-shadow:0 0 0 2px rgba(10,71,87,.35)"></div>
+                    <span style="position:absolute;left:10px;bottom:10px;font-size:11px;color:#fff;background:rgba(10,22,28,.55);padding:3px 8px;border-radius:6px">人脸框：把鼠标停在框上看是谁</span>
+                  </div>
+                  <div style="display:flex;flex-direction:column;gap:12px">
+                    <div class="card" style="padding:12px 14px">
+                      <div class="lab" style="margin-bottom:8px">拍摄信息 · 一期 EXIF</div>
+                      <div class="kv"><span>拍摄时间</span><b class="num">2026-10-31 09:17:33</b></div>
+                      <div class="kv"><span>备份时间</span><b class="num">2026-10-31 09:18:02</b></div>
+                      <div class="kv"><span>位置</span><b class="num">31.2304, 121.4737</b></div>
+                      <div class="kv"><span>设备</span><b>OnePlus PJA110</b></div>
+                      <div class="kv"><span>尺寸</span><b class="num">4032 × 3024 · 4.2 MB</b></div>
+                    </div>
+                    <div class="card" style="padding:12px 14px">
+                      <div class="lab" style="margin-bottom:8px">图中文字 · 二期 OCR（本机识别）</div>
+                      <p style="font-size:12px;line-height:1.7;color:var(--ink-2)">XX 国际会议中心<br/>2026 年度供应商大会<br/>签到处 09:00–10:30</p>
+                      <span class="btn btn-ghost btn-xs">复制文字</span>
+                    </div>
+                    <div class="card" style="padding:12px 14px">
+                      <div class="lab" style="margin-bottom:8px">出镜人物 · 三期</div>
+                      <div style="display:flex;gap:14px">
+                        <span style="display:flex;flex-direction:column;align-items:center;gap:5px;font-size:11.5px"><span class="avatar" style="width:38px;height:38px;border-radius:50%;background:var(--brand-600);color:#fff;display:inline-flex;align-items:center;justify-content:center;font-size:13px">妈</span>妈妈</span>
+                        <span style="display:flex;flex-direction:column;align-items:center;gap:5px;font-size:11.5px"><span class="avatar" style="width:38px;height:38px;border-radius:50%;background:#5B7C99;color:#fff;display:inline-flex;align-items:center;justify-content:center;font-size:13px">?</span>未命名 3</span>
+                        <span style="display:flex;flex-direction:column;align-items:center;gap:5px;font-size:11.5px;color:var(--brand-600);font-weight:600;justify-content:center">看此人全部 ›</span>
+                      </div>
+                    </div>
+                  </div>
+                </div>
+              </div>
+            </div>
+          </div>
+          <p class="caption" style="max-width:760px"><b>桌面端 · 照片详情（图库/记录共用）</b> —— 右侧三张卡就是三期的产出，一期一卡、逐期点亮，没做到的期不显示卡、不留空占位。拍摄时间与备份时间分开列：找照片按拍摄时间，查备份按备份时间，不许混。<span class="dec">位置只给原始经纬度：EXIF 存的是 WGS-84，国内地图要 GCJ-02 纠偏且地名反查需联网，一期都不做，宁可在详情里诚实给坐标，也不给一个偏了几百米的点。</span><span class="dec">人脸框用相对坐标存，图怎么缩放框都贴得住；点某个框/某个人直达该人物的照片流。</span></p>
+        </div>
+
+        <!-- ===== 桌面：设置 · 照片智能 ===== -->
+        <div class="desk-col">
+          <div class="win">
+            <div class="titlebar"><span class="tl r"></span><span class="tl y"></span><span class="tl g"></span><span class="wt"><b>牛备 NiuBackup</b> · 设置</span></div>
+            <div class="win-body">
+              <div class="main" style="width:100%">
+                <div class="main-head">
+                  <div><h4>设置 · 照片智能</h4><span class="sub">全部分析在这台电脑本地进行，不经过任何服务器</span></div>
+                </div>
+                <div style="display:flex;flex-direction:column;gap:12px">
+                  <div class="card" style="padding:13px 15px;display:flex;gap:12px;align-items:flex-start">
+                    <div style="flex:1"><b style="font-size:13px">拍摄信息（EXIF）</b><p style="font-size:12px;color:var(--ink-2);line-height:1.6;margin-top:3px">读取拍摄时间、地点坐标与设备型号。毫秒级、无额外负担。</p><div style="font-size:11.5px;color:var(--slate);margin-top:6px">已分析 <b class="num" style="color:var(--ink)">5,212 / 5,212</b></div></div>
+                    <span class="pill pill-ok"><span class="dot"></span>已开启</span>
+                  </div>
+                  <div class="card" style="padding:13px 15px;display:flex;gap:12px;align-items:flex-start">
+                    <div style="flex:1"><b style="font-size:13px">图中文字（OCR）</b><p style="font-size:12px;color:var(--ink-2);line-height:1.6;margin-top:3px">识别照片与截图中的文字，可按文字内容搜索。识别一张约需几秒 CPU，只在空闲时进行。</p><div style="font-size:11.5px;color:var(--slate);margin-top:6px">已分析 <b class="num" style="color:var(--ink)">3,940 / 5,212</b> · 待分析 <b class="num" style="color:var(--ink)">1,272</b>（空闲时自动补跑）</div></div>
+                    <span class="pill pill-ok"><span class="dot"></span>已开启</span>
+                  </div>
+                  <div class="card" style="padding:13px 15px;display:flex;gap:12px;align-items:flex-start">
+                    <div style="flex:1"><b style="font-size:13px">人物分类</b><p style="font-size:12px;color:var(--ink-2);line-height:1.6;margin-top:3px">检测人脸并按同一个人自动分组，名字由你来起。人脸特征数据只存这台电脑，可随时一键删除。</p><div style="font-size:11.5px;color:var(--slate);margin-top:6px">已分析 <b class="num" style="color:var(--ink)">0 / 5,212</b> · 尚未开启</div></div>
+                    <span class="pill"><span class="dot"></span>未开启</span>
+                  </div>
+                  <div style="display:flex;gap:10px;align-items:center">
+                    <span class="btn btn-ghost btn-sm">暂停补跑</span>
+                    <span class="btn btn-ghost btn-sm">删除全部智能分析数据</span>
+                    <span style="font-size:11.5px;color:var(--slate)">删分析数据不删照片与备份文件，两者分开。</span>
+                  </div>
+                </div>
+              </div>
+            </div>
+          </div>
+          <p class="caption" style="max-width:760px"><b>桌面端 · 设置新增「照片智能」组</b> —— 一期一个开关、一行进度；补跑进度必须可见、可暂停，不能让用户对着一台风扇狂转的电脑猜发生了什么。<span class="dec">OCR 默认开还是默认关、人物是否默认关，是本轮评审要拍的板（稿中先按「OCR 开、人物关」画，设计稿 §8 问题 2/3）。</span><span class="dec">「删除全部智能分析数据」独立成按钮：人脸特征属于敏感数据，用户想清就清，与删备份是两回事、两次确认分开走。</span></p>
+        </div>
+
+        <div class="desk-2col">
+          <!-- ===== 手机：文件库 · 智能搜索 ===== -->
+          <div class="frame-col">
+            <div class="phone"><div class="screen">
+              <div class="notch"></div>
+              <div class="statusbar"><span>10:42</span><span class="sic">
+                <svg viewBox="0 0 24 24" fill="currentColor"><rect x="3" y="14" width="3" height="6" rx="1"/><rect x="8.5" y="11" width="3" height="9" rx="1"/><rect x="14" y="8" width="3" height="12" rx="1"/><rect x="19.5" y="5" width="3" height="15" rx="1" opacity=".35"/></svg>
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><path d="M4 10.5a12 12 0 0 1 16 0M7.2 14a7.5 7.5 0 0 1 9.6 0"/><circle cx="12" cy="17.4" r="1.4" fill="currentColor" stroke="none"/></svg>
+                <svg viewBox="0 0 28 24" fill="none"><rect x="2" y="8" width="20" height="9" rx="2.5" stroke="currentColor" stroke-width="1.6" opacity=".5"/><rect x="4" y="10" width="13" height="5" rx="1.2" fill="currentColor"/><path d="M24.5 11v3" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" opacity=".5"/></svg>
+              </span></div>
+              <div class="app-body">
+                <div class="field" style="display:flex;align-items:center;gap:8px;color:var(--slate);margin-bottom:11px"><svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="11" cy="11" r="6.5"/><path d="m16 16 4.5 4.5"/></svg><span style="font-size:12.5px">搜文件名，或照片中的文字…</span></div>
+                <div class="lab" style="margin-bottom:7px">人物</div>
+                <div style="display:flex;gap:13px;margin-bottom:13px">
+                  <span style="display:flex;flex-direction:column;align-items:center;gap:4px;font-size:11px"><span class="avatar" style="width:40px;height:40px;border-radius:50%;background:var(--brand-600);color:#fff;display:inline-flex;align-items:center;justify-content:center;font-size:13px">妈</span>妈妈</span>
+                  <span style="display:flex;flex-direction:column;align-items:center;gap:4px;font-size:11px"><span class="avatar" style="width:40px;height:40px;border-radius:50%;background:#B7791F;color:#fff;display:inline-flex;align-items:center;justify-content:center;font-size:13px">宝</span>宝宝</span>
+                  <span style="display:flex;flex-direction:column;align-items:center;gap:4px;font-size:11px"><span class="avatar" style="width:40px;height:40px;border-radius:50%;background:#5B7C99;color:#fff;display:inline-flex;align-items:center;justify-content:center;font-size:13px">?</span>未命名 3</span>
+                  <span style="display:flex;flex-direction:column;align-items:center;gap:4px;font-size:11px;color:var(--brand-600);font-weight:600"><span style="width:40px;height:40px;border-radius:50%;border:1.5px dashed var(--brand-600);display:inline-flex;align-items:center;justify-content:center;font-size:15px">›</span>全部</span>
+                </div>
+                <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:9px">
+                  <div class="chips"><span class="chip on">全部</span><span class="chip">有位置</span><span class="chip">含文字</span><span class="chip">有人物</span></div>
+                  <span style="font-size:11px;color:var(--slate)" class="num">6,269 项</span>
+                </div>
+                <div class="grid-photos">
+                  <div class="tile"><div class="fillbg g1"></div><span class="glyph">IMG</span><span class="badge b-ok">有位置</span></div>
+                  <div class="tile"><div class="fillbg g2"></div><span class="glyph">IMG</span><span class="badge b-ok">含文字</span></div>
+                  <div class="tile"><div class="fillbg g3"></div><span class="glyph">IMG</span><span class="badge b-ok">2 张脸</span></div>
+                  <div class="tile"><div class="fillbg g4"></div><span class="pc-only"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"><rect x="3" y="4.5" width="18" height="12" rx="2"/><path d="M9.5 20.5h5"/></svg></span><span class="badge b-pc">仅 PC 有</span></div>
+                  <div class="tile"><div class="fillbg g5"></div><span class="glyph">IMG</span><span class="badge b-ok">有位置 · 含文字</span></div>
+                  <div class="tile"><div class="fillbg g6"></div><span class="glyph">IMG</span><span class="badge b-ok">1 张脸</span></div>
+                  <div class="tile"><div class="fillbg g7"></div><span class="glyph">IMG</span><span class="badge b-ok">已备份</span></div>
+                  <div class="tile"><div class="fillbg g8"></div><span class="glyph">IMG</span><span class="badge b-ok">有位置</span></div>
+                  <div class="tile"><div class="fillbg g9"></div><span class="glyph">IMG</span><span class="badge b-none">未备份</span></div>
+                </div>
+                <p style="font-size:11px;color:var(--slate);line-height:1.55;margin-top:10px">分析结果来自电脑（直连读取）· 更新于 <span class="num">09:18</span>；电脑不可达时显示缓存并标注时间。</p>
+              </div>
+              <nav class="tabbar">
+                <div class="tab"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M7 17.5a4.3 4.3 0 0 1-.5-8.56A5.6 5.6 0 0 1 17.3 10 3.9 3.9 0 0 1 17 17.5"/><path d="M12 12.5v7M9.6 14.6 12 12.2l2.4 2.4"/></svg>备份<span class="tdot"></span></div>
+                <div class="tab on"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><rect x="4" y="4" width="7" height="7" rx="1.8"/><rect x="13" y="4" width="7" height="7" rx="1.8"/><rect x="4" y="13" width="7" height="7" rx="1.8"/><rect x="13" y="13" width="7" height="7" rx="1.8"/></svg>文件库<span class="tdot"></span></div>
+                <div class="tab"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"><path d="M8 6h12M8 12h12M8 18h12"/><circle cx="4" cy="6" r="1.15" fill="currentColor" stroke="none"/><circle cx="4" cy="12" r="1.15" fill="currentColor" stroke="none"/><circle cx="4" cy="18" r="1.15" fill="currentColor" stroke="none"/></svg>记录<span class="tdot"></span></div>
+                <div class="tab"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"><circle cx="12" cy="8.2" r="3.6"/><path d="M5 19.6c1.4-3 4-4.4 7-4.4s5.6 1.4 7 4.4"/></svg>我的<span class="tdot"></span></div>
+              </nav>
+            </div></div>
+            <p class="caption"><b>手机端 · 文件库（智能版）</b> —— 顶部加搜索与人物横条，其余结构不动：搜索、筛选、人物都只是换了个数据来源（PC 的分析结果），网格与分页口径原样。<span class="dec">手机端永远不做分析：OCR 与人脸在手机上跑是电量灾难，且「仅 PC 有」的照片手机上根本没有原图——分析只能在 PC 做，手机经直连读结果，天经地义。</span></p>
+          </div>
+
+          <!-- ===== 手机：照片预览 · 信息 ===== -->
+          <div class="frame-col">
+            <div class="phone"><div class="screen dark" style="background:#0A161C">
+              <div class="notch"></div>
+              <div class="statusbar"><span>21:16</span><span class="sic">
+                <svg viewBox="0 0 24 24" fill="currentColor"><rect x="3" y="14" width="3" height="6" rx="1"/><rect x="8.5" y="11" width="3" height="9" rx="1"/><rect x="14" y="8" width="3" height="12" rx="1"/><rect x="19.5" y="5" width="3" height="15" rx="1" opacity=".35"/></svg>
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><path d="M4 10.5a12 12 0 0 1 16 0M7.2 14a7.5 7.5 0 0 1 9.6 0"/><circle cx="12" cy="17.4" r="1.4" fill="currentColor" stroke="none"/></svg>
+                <svg viewBox="0 0 28 24" fill="none"><rect x="2" y="8" width="20" height="9" rx="2.5" stroke="currentColor" stroke-width="1.6" opacity=".5"/><rect x="4" y="10" width="13" height="5" rx="1.2" fill="currentColor"/><path d="M24.5 11v3" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" opacity=".5"/></svg>
+              </span></div>
+              <div class="app-body">
+                <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px"><span style="font-size:13px">‹ 返回</span><span style="font-size:11.5px;opacity:.75" class="num">IMG_20261031_091733.jpg</span><span style="font-size:12px">···</span></div>
+                <div style="position:relative;border-radius:10px;overflow:hidden;height:215px" class="fillbg g1">
+                  <div style="position:absolute;left:56%;top:15%;width:44px;height:44px;border:2px solid #fff;border-radius:8px"></div>
+                  <div style="position:absolute;left:23%;top:21%;width:36px;height:36px;border:2px solid #fff;border-radius:8px"></div>
+                </div>
+                <div style="background:rgba(255,255,255,.06);border-radius:12px;padding:12px 13px;margin-top:12px">
+                  <div style="font-size:12px;line-height:1.9">
+                    <div>拍摄 <span class="num">2026-10-31 09:17</span> · OnePlus PJA110</div>
+                    <div>位置 <span class="num">31.2304, 121.4737</span>（来自电脑的分析结果）</div>
+                  </div>
+                  <div style="border-top:1px solid rgba(255,255,255,.12);margin-top:9px;padding-top:9px">
+                    <div style="font-size:11px;opacity:.7;margin-bottom:5px">图中文字</div>
+                    <p style="font-size:12px;line-height:1.65">XX 国际会议中心 · 2026 年度供应商大会 · 签到处 09:00–10:30</p>
+                  </div>
+                  <div style="border-top:1px solid rgba(255,255,255,.12);margin-top:9px;padding-top:9px;display:flex;align-items:center;gap:10px">
+                    <span style="font-size:11px;opacity:.7">人物</span>
+                    <span class="avatar" style="width:28px;height:28px;border-radius:50%;background:var(--brand-600);color:#fff;display:inline-flex;align-items:center;justify-content:center;font-size:11px">妈</span>
+                    <span class="avatar" style="width:28px;height:28px;border-radius:50%;background:#5B7C99;color:#fff;display:inline-flex;align-items:center;justify-content:center;font-size:11px">?</span>
+                    <span style="font-size:11.5px;color:#7FD1C0">看此人全部照片 ›</span>
+                  </div>
+                </div>
+                <p style="font-size:11px;opacity:.6;line-height:1.55;margin-top:10px">这张照片已备份到电脑，本地原件可安全删除。</p>
+              </div>
+            </div></div>
+            <p class="caption"><b>手机端 · 照片预览（信息条）</b> —— 预览页底部加一张信息卡：拍摄信息、图中文字、出镜人物，一屏看完，不新开页面。<span class="dec">信息卡只在直连读到 PC 分析结果时出现；老照片还没分析到的，就只显示原有的备份状态，不假装有数据。</span></p>
+          </div>
+        </div>
+      </section>
+
+      <!-- ================= 06 一键清理已备份 ================= -->
+      <section>
+        <div class="sec-head"><span class="sec-no">06</span><h2 class="sec-title">手机端 · 一键清理已备份</h2></div>
+        <p class="sec-desc">产品设计 §6.4「释放空间」的一键化：资格判定完全沿用现有口径——持有 PC 签名回执且验签通过、PC 记录完整性 ok、不在备份会话中——只是免去逐个多选，一次清掉全部可清项。入口只放两处：「我的」页存储卡（主入口）与备份完成后的弱提示；不做自动清理，每次必须用户点按并过确认弹层，系统再弹一次批量删除确认作最后闸门。详细设计见 <span class="num">docs/one-tap-cleanup-design.md</span>。</p>
+
+        <div class="desk-2col">
+          <!-- ===== 手机：我的 · 存储卡 ===== -->
+          <div class="frame-col">
+            <div class="phone"><div class="screen">
+              <div class="notch"></div>
+              <div class="statusbar"><span>10:42</span><span class="sic">
+                <svg viewBox="0 0 24 24" fill="currentColor"><rect x="3" y="14" width="3" height="6" rx="1"/><rect x="8.5" y="11" width="3" height="9" rx="1"/><rect x="14" y="8" width="3" height="12" rx="1"/><rect x="19.5" y="5" width="3" height="15" rx="1" opacity=".35"/></svg>
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><path d="M4 10.5a12 12 0 0 1 16 0M7.2 14a7.5 7.5 0 0 1 9.6 0"/><circle cx="12" cy="17.4" r="1.4" fill="currentColor" stroke="none"/></svg>
+                <svg viewBox="0 0 28 24" fill="none"><rect x="2" y="8" width="20" height="9" rx="2.5" stroke="currentColor" stroke-width="1.6" opacity=".5"/><rect x="4" y="10" width="13" height="5" rx="1.2" fill="currentColor"/><path d="M24.5 11v3" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" opacity=".5"/></svg>
+              </span></div>
+              <div class="app-body">
+                <div class="app-head"><div class="app-title">我的</div></div>
+                <div class="card" style="padding:13px 14px;margin-bottom:12px">
+                  <div style="display:flex;justify-content:space-between;align-items:baseline"><b style="font-size:13px">本机存储</b><span style="font-size:11px;color:var(--slate)">照片与视频共 <span class="num">96.4 GB</span></span></div>
+                  <div class="prog storage" style="margin:10px 0 8px"><i style="width:64%"></i></div>
+                  <div style="display:flex;justify-content:space-between;font-size:11.5px;color:var(--ink-2)"><span>已备份且可清理 <b class="num" style="color:var(--ink)">5,212 项</b></span><b class="num" style="color:var(--brand-700)">38.6 GB</b></div>
+                  <span class="btn btn-accent" style="display:flex;justify-content:center;margin-top:12px">一键清理已备份 · 释放 38.6 GB</span>
+                  <p style="font-size:11px;color:var(--slate);line-height:1.55;margin-top:9px">只清同时满足「有电脑签名回执、完整性校验通过」的原件；电脑上的副本不受影响，删后在文件库里是「仅 PC 有」，随时能取回。</p>
+                </div>
+                <div class="card" style="padding:11px 14px;display:flex;gap:10px;align-items:center;margin-bottom:12px">
+                  <span class="badge b-ok" style="flex:none">新</span>
+                  <p style="font-size:11.5px;color:var(--ink-2);line-height:1.55">刚才的备份新增可清理 <b class="num">128 项 · 3.4 GB</b>。想逐个挑着删，去文件库长按多选 →「释放空间」。</p>
+                </div>
+                <div style="display:flex;flex-direction:column;gap:2px;font-size:12.5px">
+                  <div style="display:flex;justify-content:space-between;padding:11px 2px;border-bottom:1px solid var(--line)"><span>账号</span><span style="color:var(--slate)" class="num">machang1011@qq.com</span></div>
+                  <div style="display:flex;justify-content:space-between;padding:11px 2px;border-bottom:1px solid var(--line)"><span>自动备份</span><span style="color:var(--brand-700);font-weight:600">已开启</span></div>
+                  <div style="display:flex;justify-content:space-between;padding:11px 2px;border-bottom:1px solid var(--line)"><span>网络</span><span style="color:var(--slate)">已组网 · 直连</span></div>
+                  <div style="display:flex;justify-content:space-between;padding:11px 2px"><span>关于牛备</span><span style="color:var(--slate)">开源免费 ›</span></div>
+                </div>
+              </div>
+              <nav class="tabbar">
+                <div class="tab"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M7 17.5a4.3 4.3 0 0 1-.5-8.56A5.6 5.6 0 0 1 17.3 10 3.9 3.9 0 0 1 17 17.5"/><path d="M12 12.5v7M9.6 14.6 12 12.2l2.4 2.4"/></svg>备份<span class="tdot"></span></div>
+                <div class="tab"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><rect x="4" y="4" width="7" height="7" rx="1.8"/><rect x="13" y="4" width="7" height="7" rx="1.8"/><rect x="4" y="13" width="7" height="7" rx="1.8"/><rect x="13" y="13" width="7" height="7" rx="1.8"/></svg>文件库<span class="tdot"></span></div>
+                <div class="tab"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"><path d="M8 6h12M8 12h12M8 18h12"/><circle cx="4" cy="6" r="1.15" fill="currentColor" stroke="none"/><circle cx="4" cy="12" r="1.15" fill="currentColor" stroke="none"/><circle cx="4" cy="18" r="1.15" fill="currentColor" stroke="none"/></svg>记录<span class="tdot"></span></div>
+                <div class="tab on"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"><circle cx="12" cy="8.2" r="3.6"/><path d="M5 19.6c1.4-3 4-4.4 7-4.4s5.6 1.4 7 4.4"/></svg>我的<span class="tdot"></span></div>
+              </nav>
+            </div></div>
+            <p class="caption"><b>手机端 · 「我的」页存储卡（一键清理主入口）</b> —— 计数与可释放量永远同屏出现，按钮文案直接带量（释放 38.6 GB），不让用户点了才知道有多少。<span class="dec">计数只统计过硬闸的项：回执钉扎验签通过 + 完整性 ok + 不在会话中；有一项不过就不计数，宁可少报。手动多选释放保留在文件库，两条路同一资格口径。</span></p>
+          </div>
+
+          <!-- ===== 手机：确认弹层 ===== -->
+          <div class="frame-col">
+            <div class="phone"><div class="screen">
+              <div class="notch"></div>
+              <div class="statusbar"><span>10:42</span><span class="sic">
+                <svg viewBox="0 0 24 24" fill="currentColor"><rect x="3" y="14" width="3" height="6" rx="1"/><rect x="8.5" y="11" width="3" height="9" rx="1"/><rect x="14" y="8" width="3" height="12" rx="1"/><rect x="19.5" y="5" width="3" height="15" rx="1" opacity=".35"/></svg>
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><path d="M4 10.5a12 12 0 0 1 16 0M7.2 14a7.5 7.5 0 0 1 9.6 0"/><circle cx="12" cy="17.4" r="1.4" fill="currentColor" stroke="none"/></svg>
+                <svg viewBox="0 0 28 24" fill="none"><rect x="2" y="8" width="20" height="9" rx="2.5" stroke="currentColor" stroke-width="1.6" opacity=".5"/><rect x="4" y="10" width="13" height="5" rx="1.2" fill="currentColor"/><path d="M24.5 11v3" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" opacity=".5"/></svg>
+              </span></div>
+              <div class="app-body" style="opacity:.35">
+                <div class="app-head"><div class="app-title">我的</div></div>
+                <div class="card" style="padding:13px 14px"><b style="font-size:13px">本机存储</b><div class="prog storage" style="margin:10px 0 8px"><i style="width:64%"></i></div><div style="font-size:11.5px;color:var(--ink-2)">已备份且可清理 <b class="num">5,212 项 · 38.6 GB</b></div></div>
+              </div>
+              <div class="confirm-sheet" style="position:absolute;left:0;right:0;bottom:0;background:var(--paper,#fff);border-radius:18px 18px 0 0;padding:18px 18px 22px;box-shadow:0 -12px 32px rgba(8,30,38,.25)">
+                <b style="font-size:15px">一键清理已备份</b>
+                <div style="display:flex;justify-content:space-between;font-size:12.5px;margin-top:14px"><span>将清理本地原件</span><b><span class="num">5,212</span> 个文件</b></div>
+                <div style="display:flex;justify-content:space-between;font-size:12.5px;margin-top:7px"><span>预计释放</span><b class="num" style="color:var(--brand-700)">38.6 GB</b></div>
+                <div style="display:flex;justify-content:space-between;font-size:12.5px;margin-top:7px"><span>其中</span><span style="color:var(--ink-2)">照片 <span class="num">4,860</span> · 视频 <span class="num">352</span></span></div>
+                <div class="chips" style="margin-top:13px"><span class="chip on">全部</span><span class="chip">仅照片</span><span class="chip">仅视频</span></div>
+                <p style="font-size:11.5px;color:var(--ink-2);line-height:1.6;margin-top:12px">删的只是手机上的原件，<b>电脑上的副本完好</b>，之后在文件库里显示为「仅 PC 有」，可随时取回。接下来系统会再弹一次批量删除确认（部分机型会先进回收站，以系统为准）。</p>
+                <div style="display:flex;gap:10px;margin-top:15px">
+                  <span class="btn btn-ghost" style="flex:1;text-align:center">取消</span>
+                  <span class="btn btn-accent" style="flex:2;text-align:center">清理并释放 38.6 GB</span>
+                </div>
+              </div>
+            </div></div>
+            <p class="caption"><b>手机端 · 一键清理确认弹层</b> —— 数量、体积、照片/视频拆分、范围切换全在这一层说清；主按钮写「清理并释放」，不写「删除」——删的是冗余原件，不是数据。<span class="dec">这一层之后还有系统的批量删除确认作最后闸门，是安卓给的免费安全网，文案提前说清、免得用户以为要逐个弹。默认范围「全部」与不设冷静期是设计稿 §6 的两个待确认默认项，有异议就改。</span><span class="dec">清理结果页只报「成功 X · 失败 Y（点看原因）」，成功项即时转「仅 PC 有」；中途取消系统弹层等于全停，一个不删。</span></p>
+          </div>
+        </div>
+      </section>
+
             <footer>
-        <span>牛备 NiuBackup · 界面设计稿 v1.6 · <span class="num">2026-10-31</span></span>
-        <span>评审点：配色 / 字标 / 手机四页结构 / 暂停与继续备份 / 自动组网与网络状态 / 文件库与记录分页 / 播放与照片预览 / 扫码登录与同账号自动组网 / 开源免费 · 无授权期限 / 桌面侧边栏与记录预览 / 服务端进程拓扑与管理后台 —— 圈改后照定稿实现</span>
+        <span>牛备 NiuBackup · 界面设计稿 v1.7 · <span class="num">2026-11-14</span></span>
+        <span>评审点：配色 / 字标 / 手机四页结构 / 暂停与继续备份 / 自动组网与网络状态 / 文件库与记录分页 / 播放与照片预览 / 扫码登录与同账号自动组网 / 开源免费 · 无授权期限 / 桌面侧边栏与记录预览 / 服务端进程拓扑与管理后台 / 照片智能三期（图库页 / 详情三卡 / 文字搜索与人物） / 一键清理已备份 —— 圈改后照定稿实现</span>
       </footer>
     </div>
   </body>

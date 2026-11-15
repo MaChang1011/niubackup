@@ -24,3 +24,9 @@ android/fix1/
 *.iml
 .DS_Store
 target/
+
+# tauri build-generated schemas
+desktop/src-tauri/gen/
+
+# ONNX models (fetched from ModelScope, see receiver/BUILD.md)
+lib/models/*/*.onnx
