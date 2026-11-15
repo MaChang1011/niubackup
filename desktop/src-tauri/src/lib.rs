@@ -180,8 +180,11 @@ fn spawn_engine(app: &AppHandle, state: &State<ShellState>) -> Result<(), String
     let java = java_bin(&engine);
     let appdir = engine.join("app");
     let sep = if cfg!(windows) { ";" } else { ":" };
+    // NOTE: the engine classpath names jars explicitly — adding a jar
+    // to app/lib is not enough; it must be listed here (photo intel
+    // one-phase: metadata-extractor + its xmpcore dependency).
     let cp = format!(
-        "{}{}{}{}{}",
+        "{}{}{}{}{}{}{}{}{}{}{}",
         appdir.join("classes").to_string_lossy(),
         sep,
         appdir
@@ -192,6 +195,21 @@ fn spawn_engine(app: &AppHandle, state: &State<ShellState>) -> Result<(), String
         appdir
             .join("lib")
             .join("slf4j-api-2.0.16.jar")
+            .to_string_lossy(),
+        sep,
+        appdir
+            .join("lib")
+            .join("metadata-extractor-2.19.0.jar")
+            .to_string_lossy(),
+        sep,
+        appdir
+            .join("lib")
+            .join("xmpcore-6.1.11.jar")
+            .to_string_lossy(),
+        sep,
+        appdir
+            .join("lib")
+            .join("onnxruntime-1.19.2.jar")
             .to_string_lossy()
     );
     fs::create_dir_all(&cfg.data_dir).map_err(|e| e.to_string())?;

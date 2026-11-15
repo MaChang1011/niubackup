@@ -20,6 +20,106 @@ let recTotal = 0;
 const REC_PAGE = 50;
 let timers = [];
 let bannerDismissed = false;
+let syncSeenAtMs = null;   // 本页首次见到已登录账号的时刻（同步从未成功时的宽限起算点）
+// Live backup-progress polling (2026-10-31): the overview banner on the
+// 概览 page refreshes from the control API /progress every PROGRESS_MS.
+// speed is a sliding average over the last three poll windows of
+// roundBytesDone deltas (single-window deltas jitter too much to show).
+const PROGRESS_MS = 1500;
+let progressTimer = null;
+let progressSamples = [];      // [{tsMs, roundBytesDone}] of the in-flight file; last 4 = 3 windows
+let progressFileKey = null;    // currentPath#roundFileIndex the samples belong to
+function startProgressPolling() {
+  if (progressTimer) clearInterval(progressTimer);
+  progressTimer = setInterval(pollProgress, PROGRESS_MS);
+}
+function stopProgressPolling() {
+  if (progressTimer) { clearInterval(progressTimer); progressTimer = null; }
+}
+async function pollProgress() {
+  if ($("appView").hidden) return;
+  let data;
+  try { data = await api("/progress"); } catch (e) { renderBprogIdle(); return; }
+  const devices = data.devices || [];
+  const running = devices.filter((d) => d.state === "running");
+  if (!running.length) {
+    progressSamples = [];
+    progressFileKey = null;
+    renderBprogIdle();
+    return;
+  }
+  // Show the most recently updated running device (usually the only one).
+  const d = running.reduce((a, b) => (b.updated_at_ms > a.updated_at_ms ? b : a));
+  renderBprog(d);
+  // Derive per-file speed as a sliding average over the last three poll
+  // windows. round_bytes_done/total are already the in-flight file's
+  // bytes, so this is the current file's speed, never a batch speed.
+  // When the file changes, reset the samples instead of carrying the
+  // previous file's rate over.
+  const fSpeedEl = $("bprogFSpeed");
+  const key = (d.current_path || "") + "#" + d.round_file_index;
+  if (key !== progressFileKey) {
+    progressFileKey = key;
+    progressSamples = [];
+  }
+  progressSamples.push({ tsMs: Date.now(), roundBytesDone: d.round_bytes_done });
+  while (progressSamples.length > 4) progressSamples.shift();
+  if (fSpeedEl) {
+    let text = "—";
+    if (progressSamples.length >= 2) {
+      const first = progressSamples[0];
+      const last = progressSamples[progressSamples.length - 1];
+      const dt = (last.tsMs - first.tsMs) / 1000;
+      const db = last.roundBytesDone - first.roundBytesDone;
+      if (dt > 0 && db >= 0) {
+        const speed = db / dt;
+        text = speed > 0 ? humanBytes(speed) + "/s" : "—";
+      }
+    }
+    fSpeedEl.textContent = text;
+  }
+}
+function renderBprogIdle() {
+  const root = $("bprog");
+  if (!root) return;
+  root.classList.add("idle");
+  $("bprogIc").textContent = "⏸";
+  $("bprogTitle").textContent = "当前无备份会话";
+  $("bprogSub").textContent = "等待手机发起备份";
+  $("bprogFile").hidden = true;
+  const fBar = $("bprogFBar");
+  if (fBar) fBar.style.width = "0%";
+}
+function renderBprog(d) {
+  const root = $("bprog");
+  if (!root) return;
+  root.classList.remove("idle");
+  $("bprogIc").textContent = "✓";
+  // Single-file progress only (prototype-approved): no round label,
+  // no overall/batch bar, no live session counts. The counts live
+  // in the post-session summary, not in the live banner.
+  $("bprogTitle").textContent = "正在备份";
+  $("bprogSub").textContent = d.device_name || d.device_id;
+  // Current-file card.
+  const fc = $("bprogFile");
+  if (d.current_path && d.state === "running" && d.round_file_index > 0) {
+    fc.hidden = false;
+    $("bprogFIcon").textContent =
+      /\.(mp4|mov|3gp|webm|mkv)$/i.test(d.current_path) ? "🎬"
+      : /\.(jpe?g|png|webp|heic|gif|bmp)$/i.test(d.current_path) ? "🖼"
+      : "📄";
+    $("bprogFName").textContent = d.current_path;
+    $("bprogFName").title = d.current_path;
+    const fPct = d.round_bytes_total > 0
+      ? Math.min(100, Math.round((d.round_bytes_done / d.round_bytes_total) * 100)) : 0;
+    $("bprogFBytes").textContent =
+      `${humanBytes(d.round_bytes_done)} / ${humanBytes(d.round_bytes_total)} · ${fPct}%`;
+    const fBar = $("bprogFBar");
+    if (fBar) fBar.style.width = fPct + "%";
+  } else {
+    fc.hidden = true;
+  }
+}
 
 // ------------------------------------------------------------------ utils
 
@@ -102,7 +202,7 @@ function show(view) {
   $("appView").hidden = view !== "app";
 }
 
-function stopTimers() { timers.forEach(clearInterval); timers = []; }
+function stopTimers() { timers.forEach(clearInterval); timers = []; stopProgressPolling(); }
 
 // ------------------------------------------------------------------ boot
 
@@ -167,6 +267,7 @@ function afterLogin() {
       if (page === "storage") renderStorage();
     } catch (e) { /* transient */ }
   }, 5000));
+  startProgressPolling();
 }
 
 // ------------------------------------------------------------------ login: QR tab (design v1.4, default)
@@ -390,15 +491,16 @@ function goto(p) {
   page = p;
   document.querySelectorAll(".nav-item").forEach((n) =>
     n.classList.toggle("active", n.dataset.page === p));
-  ["overview", "devices", "storage", "records", "logs", "settings"].forEach((x) => {
+  ["overview", "devices", "storage", "records", "gallery", "logs", "settings"].forEach((x) => {
     $("page-" + x).hidden = x !== p;
   });
   if (p === "overview") renderOverview();
   if (p === "devices") renderDevices();
   if (p === "storage") renderStorage();
   if (p === "records") loadRecords(true);
+  if (p === "gallery") loadGallery(false);
   if (p === "logs") renderLogs();
-  if (p === "settings") renderSettings();
+  if (p === "settings") { renderSettings(); renderIntelSettings(); }
 }
 
 // ------------------------------------------------------------------ 概览
@@ -428,9 +530,20 @@ async function renderOverview() {
   if (status.account) {
     $("ovAccount").textContent = status.account.account;
     // v1.5: no license/expiry copy anywhere — one flat statement.
-    $("ovAccountSub").textContent =
-      "开源免费 · 永久可用" +
-      (status.last_sync_ok_ms ? `\n上次同步 ${fmtDay(status.last_sync_ok_ms)}` : "");
+    let sub = "开源免费 · 永久可用";
+    if (status.last_sync_ok_ms) sub += `\n上次同步 ${fmtDay(status.last_sync_ok_ms)}`;
+    // 同步异常必须在界面上可见（走查 #19）：引擎同步失败时靠本地缓存
+    // 照常服务，用户不该只能从日志里发现问题（例：令牌失效的 401）。
+    // 判据：上次成功距今超过 2 个同步周期（600 秒）；从来没成功过时，
+    // 以本页首次见到该账号起算、给 10 分钟宽限（约当于引擎启动宽限）。
+    if (syncSeenAtMs == null) syncSeenAtMs = Date.now();
+    const syncStale = status.last_sync_ok_ms
+      ? (Date.now() - status.last_sync_ok_ms > 600_000)
+      : (Date.now() - syncSeenAtMs > 600_000);
+    if (syncStale) sub += "\n⚠ 账号同步异常，正在用本地缓存运行";
+    $("ovAccountSub").textContent = sub;
+  } else {
+    syncSeenAtMs = null;
   }
   const st = status.storage || {};
   // Disk-based bar (quota abolished with the license): full = the
@@ -594,10 +707,16 @@ function integrityChip(v) {
   return `<span class="chip slate">${esc(v)}</span>`;
 }
 
-async function selectRecord(rec, row) {
-  document.querySelectorAll(".rec-row").forEach((x) => x.classList.remove("selected"));
-  row.classList.add("selected");
-  const pane = $("previewPane");
+/** 记录预览（记录页与图库页共用）：paneEl 缺省是记录页的预览栏，
+ *  图库页传自己的栏位。rec 允许字段不全（图库文字搜索命中只有
+ *  id/path/taken_at），缺失项显示「—」、无 device_id 时不给
+ *  打开文件按钮（拼不出本机绝对路径）。 */
+async function selectRecord(rec, row, paneEl) {
+  document.querySelectorAll(".rec-row.selected, .gal-tile.selected")
+    .forEach((x) => x.classList.remove("selected"));
+  if (row) row.classList.add("selected");
+  const pane = paneEl || $("previewPane");
+  pane.dataset.rid = String(rec.id);
   pane.innerHTML = '<div class="empty">加载预览…</div>';
   let imgUrl = null;
   try {
@@ -612,19 +731,39 @@ async function selectRecord(rec, row) {
     <dl class="kv">
       <dt>大小</dt><dd>${humanBytes(rec.size)}</dd>
       <dt>备份时间</dt><dd>${fmtTime(rec.backed_at)}</dd>
-      <dt>完整性</dt><dd>${rec.integrity === "ok" ? "校验 OK · SHA-256 一致" : esc(rec.integrity)}</dd>
-      <dt>SHA-256</dt><dd>${esc(String(rec.sha256).slice(0, 24))}…</dd>
-      <dt>来源设备</dt><dd>${esc(rec.device_id)}</dd>
+      <dt>完整性</dt><dd>${rec.integrity === "ok" ? "校验 OK · SHA-256 一致" : rec.integrity ? esc(rec.integrity) : "—"}</dd>
+      <dt>SHA-256</dt><dd>${rec.sha256 ? esc(String(rec.sha256).slice(0, 24)) + "…" : "—"}</dd>
+      <dt>来源设备</dt><dd>${rec.device_id ? esc(rec.device_id) : "—"}</dd>
     </dl>
-    <div class="row-gap">
+    <div id="pvIntel"></div>
+    ${rec.device_id ? `<div class="row-gap">
       <button class="btn btn-primary btn-sm" id="pvOpen">${rec.kind === "video" ? "打开文件播放" : "打开文件"}</button>
       <button class="btn btn-ghost btn-sm" id="pvFolder">打开所在文件夹</button>
-    </div>
+    </div>` : ""}
     ${rec.kind === "video" ? '<p class="hint">视频在电脑上用系统播放器打开播放；这里显示的是封面帧。</p>' : ""}`;
-  $("pvOpen").addEventListener("click", () =>
+  // 按钮在栏位内查（记录页与图库页各有一份同名 id，全局查会串栏）。
+  const pvOpen = pane.querySelector("#pvOpen");
+  if (pvOpen) pvOpen.addEventListener("click", () =>
     invoke("open_path", { path: abs }).catch((e) => toast(String(e))));
-  $("pvFolder").addEventListener("click", () =>
+  const pvFolder = pane.querySelector("#pvFolder");
+  if (pvFolder) pvFolder.addEventListener("click", () =>
     invoke("open_path", { path: abs.replace(/[\\/][^\\/]*$/, "") }).catch((e) => toast(String(e))));
+  // 照片智能一期：拍摄信息（EXIF）按需拉取；无数据/失败静默不显示。
+  api(`/records/${rec.id}/intel`).then((d) => {
+    if (!d || !d.meta) return;
+    const el = pane.querySelector("#pvIntel");
+    if (!el || pane.dataset.rid !== String(rec.id)) return;
+    const m = d.meta;
+    const rows = [];
+    if (m.taken_at) rows.push(`<dt>拍摄时间</dt><dd>${fmtTime(m.taken_at)}</dd>`);
+    if (m.lat != null && m.lon != null) {
+      const coord = `${Number(m.lat).toFixed(4)}, ${Number(m.lon).toFixed(4)}`;
+      rows.push(`<dt>拍摄地点</dt><dd>${m.city ? `${esc(m.city)} · ${coord}` : coord}</dd>`);
+    }
+    if (m.camera) rows.push(`<dt>拍摄设备</dt><dd>${esc(m.camera)}</dd>`);
+    if (!rows.length) return;
+    el.innerHTML = `<div class="pv-intel-title">拍摄信息</div><dl class="kv">${rows.join("")}</dl>`;
+  }).catch(() => {});
 }
 
 function recordAbsPath(rec) {
@@ -723,6 +862,486 @@ $("setRestart").addEventListener("click", async () => {
   }
 });
 $("setLogout").addEventListener("click", doLogout);
+
+// ------------------------------------------------------------------ 图库（照片智能）
+// 记录页回答「备没备上」，图库页回答「拍了什么、去哪找」。数据口径：
+// 浏览/人物两种模式都把 /records 式行全量拉到本地（接口页长上限
+// 200，约 2000 条 = 10 次请求），分组/筛选纯前端做；网格按块追加
+// 渲染（哨兵 + IntersectionObserver），缩略图只随块取 blob。
+// 文字搜索走 /gallery/search（OCR 全文），另并入本地缓存里的
+// 文件名命中（原型 §05：搜索框一次查两处），按 id 去重。
+
+const GAL_PAGE = 200;
+const GAL_CHUNK = 120;
+let galAll = null;          // 全部记录缓存（浏览数据集 + 城市汇聚 + 文件名搜索源）
+let galPersons = null;      // /gallery/persons 缓存（null = 未拉/已失效）
+let galPersonId = null;     // 当前人物过滤
+let galPersonPhotos = null; // 人物过滤数据集
+let galQuery = "";          // 非空 = 搜索模式
+let galKind = "";           // 类型筛选："" 全部 / "image" 照片 / "video" 视频（与人物/城市/搜索叠加，只过滤渲染）
+let galSearchEntries = null; // 最近一次搜索的命中集（类型切换只重渲染这份数据，不重发请求）
+let galSeq = 0;             // 异步世代号：迟到的搜索/人物结果丢弃
+let galQueue = [];          // 待渲染序列 {h:月份} | {rec}
+let galRendered = 0;
+let galCurGrid = null;
+let galObserver = null;
+let galTileUrls = [];       // 网格缩略图的 blob URL（与记录页的全局表分开管）
+let galFaceUrls = [];       // 人物封面的 blob URL
+
+async function galBlob(path, bag) {
+  const r = await invoke("api_request", { method: "GET", path, body: null });
+  if (r.status < 200 || r.status >= 300) throw new Error("HTTP " + r.status);
+  const blob = new Blob([b64Bytes(r.bodyBase64)], {
+    type: r.contentType || "application/octet-stream",
+  });
+  const u = URL.createObjectURL(blob);
+  bag.push(u);
+  return u;
+}
+function galClearUrls(bag) { bag.forEach((u) => URL.revokeObjectURL(u)); bag.length = 0; }
+function galDisconnectObserver() {
+  if (galObserver) { galObserver.disconnect(); galObserver = null; }
+}
+
+async function galFetchAll(pathBase) {
+  const out = [];
+  let offset = 0;
+  for (;;) {
+    const d = await api(`${pathBase}?limit=${GAL_PAGE}&offset=${offset}`);
+    out.push(...d.records);
+    offset += d.records.length;
+    if (!d.records.length || offset >= d.total) break;
+  }
+  return out;
+}
+
+async function loadGallery(force) {
+  if (galAll && !force) {
+    if (galPersons == null) await galLoadPersons(); else galRenderPersons();
+    if (galQuery) galDoSearch(galQuery); else galRenderGrid();
+    return;
+  }
+  $("galMain").innerHTML = '<div class="empty">加载中…</div>';
+  try {
+    galAll = await galFetchAll("/records");
+  } catch (e) {
+    $("galMain").innerHTML = `<div class="empty">图库加载失败：${esc(e.message)}</div>`;
+    return;
+  }
+  galFillCities();
+  await galLoadPersons();
+  if (galQuery) galDoSearch(galQuery); else galRenderGrid();
+}
+
+function galFillCities() {
+  const sel = $("galCity");
+  const cur = sel.value;
+  const counts = new Map();
+  for (const r of galAll) if (r.city) counts.set(r.city, (counts.get(r.city) || 0) + 1);
+  const cities = [...counts.entries()].sort((a, b) => b[1] - a[1]);
+  sel.innerHTML = '<option value="all">全部地点</option>' +
+    '<option value="loc">有定位</option><option value="noloc">无定位</option>' +
+    cities.map(([c, n]) =>
+      `<option value="city:${esc(c)}">${esc(c)} · ${n}</option>`).join("");
+  sel.value = [...sel.options].some((o) => o.value === cur) ? cur : "all";
+}
+
+// ---------------------------------------------------------- 人物条
+
+async function galLoadPersons() {
+  try {
+    const d = await api("/gallery/persons");
+    galPersons = d.persons || [];
+  } catch (e) {
+    galPersons = [];
+  }
+  galRenderPersons();
+}
+
+function galRenderPersons() {
+  const wrap = $("galPersons");
+  const row = $("galPersonRow");
+  galClearUrls(galFaceUrls);
+  if (!galPersons || !galPersons.length) {
+    wrap.hidden = true;
+    row.innerHTML = "";
+    return;
+  }
+  wrap.hidden = false;
+  row.innerHTML = "";
+  const all = document.createElement("div");
+  all.className = "gal-person" + (galPersonId == null ? " active" : "");
+  all.innerHTML = `<div class="gal-face gal-face-all">全部</div>
+    <div class="gal-pname">全部</div>
+    <div class="gal-pcount">${galAll ? galAll.length + " 张" : ""}</div>`;
+  all.addEventListener("click", () => galSelectPerson(null));
+  row.appendChild(all);
+  for (const p of galPersons) {
+    const el = document.createElement("div");
+    el.className = "gal-person" + (galPersonId === p.id ? " active" : "");
+    const label = p.name || "未命名";
+    el.innerHTML = `<div class="gal-face"></div>
+      <div class="gal-pname" title="${esc(label)}">${esc(label)}</div>
+      <div class="gal-pcount">${p.count} 张</div>`;
+    el.addEventListener("click", () =>
+      galSelectPerson(galPersonId === p.id ? null : p.id));
+    row.appendChild(el);
+    galFillFace(el.querySelector(".gal-face"), p);
+  }
+}
+
+/** 人物封面：封面照片缩略图按 cover_bbox（原图坐标）裁出人脸圆图。
+ *  需要原图宽（/records/{id}/intel 的 meta.width）把 bbox 换算到
+ *  320px 缩略图坐标；任一环失败就退化为整张缩略图/色块占位。 */
+function galFillFace(faceEl, p) {
+  const initial = (p.name || "?").slice(0, 1);
+  if (p.cover_file_id == null) {
+    faceEl.classList.add("gal-face-ph");
+    faceEl.textContent = initial;
+    return;
+  }
+  const img = document.createElement("img");
+  img.alt = "";
+  faceEl.appendChild(img);
+  let origW = 0;
+  let imgReady = false;
+  const apply = () => {
+    if (imgReady && origW && p.cover_bbox) galCropFace(img, p.cover_bbox, origW);
+  };
+  img.addEventListener("load", () => { imgReady = true; apply(); });
+  galBlob(`/records/${p.cover_file_id}/thumb`, galFaceUrls)
+    .then((u) => { img.src = u; })
+    .catch(() => {
+      faceEl.classList.add("gal-face-ph");
+      faceEl.textContent = initial;
+      img.remove();
+    });
+  api(`/records/${p.cover_file_id}/intel`).then((d) => {
+    if (d && d.meta && d.meta.width) { origW = d.meta.width; apply(); }
+  }).catch(() => {});
+}
+
+function galCropFace(img, bbox, origW) {
+  const D = 54; // .gal-face 的直径
+  const tw = img.naturalWidth;
+  if (!tw || !origW || !bbox || !bbox.w) return;
+  const s = tw / origW;
+  const bw = bbox.w * s;
+  const bh = (bbox.h || bbox.w) * s;
+  const cx = (bbox.x + bbox.w / 2) * s;
+  const cy = (bbox.y + (bbox.h || bbox.w) / 2) * s;
+  const k = D / (Math.max(bw, bh) * 1.3);
+  img.style.width = (img.naturalWidth * k) + "px";
+  img.style.height = (img.naturalHeight * k) + "px";
+  img.style.left = (D / 2 - cx * k) + "px";
+  img.style.top = (D / 2 - cy * k) + "px";
+}
+
+async function galSelectPerson(pid) {
+  if (galQuery) { galQuery = ""; $("galSearch").value = ""; }
+  galPersonId = pid;
+  galPersonPhotos = null;
+  galRenderPersons();
+  if (pid == null) { galRenderGrid(); return; }
+  const seq = ++galSeq;
+  $("galMain").innerHTML = '<div class="empty">加载中…</div>';
+  try {
+    const rows = await galFetchAll(`/gallery/persons/${pid}/photos`);
+    if (seq !== galSeq) return;
+    galPersonPhotos = rows;
+  } catch (e) {
+    if (seq !== galSeq) return;
+    toast("人物照片加载失败：" + e.message);
+    galPersonId = null;
+    galRenderPersons();
+  }
+  galRenderGrid();
+}
+
+// ---------------------------------------------------------- 网格
+
+function galEffTime(r) { return r.taken_at || r.backed_at || 0; }
+function galMonthLabel(ms) {
+  const d = new Date(ms);
+  return `${d.getFullYear()} 年 ${d.getMonth() + 1} 月`;
+}
+
+function galFilteredItems() {
+  let items = (galPersonId != null && galPersonPhotos)
+    ? galPersonPhotos : (galAll || []);
+  const f = $("galCity").value;
+  if (f === "loc") items = items.filter((r) => r.has_location);
+  else if (f === "noloc") items = items.filter((r) => !r.has_location);
+  else if (f.startsWith("city:")) {
+    const c = f.slice(5);
+    items = items.filter((r) => r.city === c);
+  }
+  if (galKind) items = items.filter(galKindMatch);
+  return items.slice().sort((a, b) =>
+    (galEffTime(b) - galEffTime(a)) || (b.id - a.id));
+}
+
+function galRenderGrid() {
+  galDisconnectObserver();
+  galClearUrls(galTileUrls);
+  const main = $("galMain");
+  main.innerHTML = "";
+  $("galPreviewPane").innerHTML = '<div class="empty">从左侧选择一张照片查看预览</div>';
+  const items = galFilteredItems();
+  $("galTotal").textContent = galPersonId != null
+    ? `这个人 · ${items.length} 张`
+    : `共 ${items.length} 张 · 按拍摄时间分组`;
+  if (!items.length) {
+    main.innerHTML = '<div class="empty">没有符合条件的照片</div>';
+    return;
+  }
+  galQueue = [];
+  let lastMonth = "";
+  for (const r of items) {
+    const m = galMonthLabel(galEffTime(r));
+    if (m !== lastMonth) { galQueue.push({ h: m }); lastMonth = m; }
+    galQueue.push({ rec: r });
+  }
+  galRendered = 0;
+  galCurGrid = null;
+  const more = document.createElement("div");
+  more.id = "galMore";
+  more.className = "gal-more";
+  more.textContent = "加载更多…";
+  main.appendChild(more);
+  galRenderChunk();
+  galObserver = new IntersectionObserver((es) => {
+    if (es.some((e) => e.isIntersecting)) galRenderChunk();
+  }, { rootMargin: "800px" });
+  galObserver.observe(more);
+}
+
+function galRenderChunk() {
+  const main = $("galMain");
+  const more = $("galMore");
+  if (!more) return;
+  const end = Math.min(galQueue.length, galRendered + GAL_CHUNK);
+  for (; galRendered < end; galRendered++) {
+    const it = galQueue[galRendered];
+    if (it.h) {
+      const h = document.createElement("div");
+      h.className = "gal-month";
+      h.textContent = it.h;
+      main.insertBefore(h, more);
+      galCurGrid = document.createElement("div");
+      galCurGrid.className = "gal-grid";
+      main.insertBefore(galCurGrid, more);
+    } else if (galCurGrid) {
+      galCurGrid.appendChild(galTile(it.rec, null));
+    }
+  }
+  if (galRendered >= galQueue.length) {
+    more.remove();
+    galDisconnectObserver();
+  }
+}
+
+function galKindOf(p) {
+  const ext = String(p).split(".").pop().toLowerCase();
+  if (["jpg", "jpeg", "png", "gif", "bmp", "webp", "heic", "heif"].includes(ext)) return "image";
+  if (["mp4", "mov", "mkv", "avi", "webm", "3gp", "m4v"].includes(ext)) return "video";
+  return "file";
+}
+
+function galKindOfRec(r) {
+  // /records 行自带 kind（image/video/other）；搜索文字命中行没有 kind，
+  // 由 galKindOf 按 path 扩展名推导（other 在那边记作 file）。统一归一三档。
+  const k = r.kind || galKindOf(r.path);
+  return k === "image" ? "image" : k === "video" ? "video" : "other";
+}
+function galKindMatch(r) { return !galKind || galKindOfRec(r) === galKind; }
+
+function galSnippetHtml(snip) {
+  // 服务端片段用 [方括号] 标命中词；先转义再换 <mark>（转义不动方括号）。
+  return esc(snip).replace(/\[([^\]]+)\]/g, "<mark>$1</mark>");
+}
+
+function galTile(rec, snip) {
+  const t = document.createElement("div");
+  t.className = "gal-tile";
+  const icon = rec.kind === "video" ? "🎬" : rec.kind === "image" ? "🖼" : "📄";
+  t.innerHTML = `
+    <div class="gal-thumbwrap">
+      ${rec.thumb ? '<img class="gal-img" alt="">' : `<div class="gal-thumb-ph">${icon}</div>`}
+      ${rec.kind === "video" ? '<span class="gal-badge gal-badge-l">▶</span>' : ""}
+      ${rec.has_location ? `<span class="gal-badge gal-badge-r">📍${rec.city ? esc(rec.city) : ""}</span>` : ""}
+    </div>
+    <div class="gal-tname" title="${esc(rec.path)}">${esc(baseName(rec.path))}</div>
+    ${snip ? `<div class="gal-snip">${galSnippetHtml(snip)}</div>` : ""}`;
+  if (rec.thumb) {
+    const img = t.querySelector("img");
+    galBlob(`/records/${rec.id}/thumb`, galTileUrls)
+      .then((u) => { img.src = u; })
+      .catch(() => {});
+  }
+  t.addEventListener("click", () => selectRecord(rec, t, $("galPreviewPane")));
+  return t;
+}
+
+// ---------------------------------------------------------- 搜索
+
+async function galDoSearch(q) {
+  const seq = ++galSeq;
+  galDisconnectObserver();
+  galClearUrls(galTileUrls);
+  const main = $("galMain");
+  main.innerHTML = '<div class="empty">搜索中…</div>';
+  let hits = [];
+  try {
+    const d = await api(`/gallery/search?q=${encodeURIComponent(q)}&limit=200`);
+    hits = d.hits || [];
+  } catch (e) {
+    if (seq === galSeq) {
+      galSearchEntries = [];
+      main.innerHTML = `<div class="empty">搜索失败：${esc(e.message)}</div>`;
+    }
+    return;
+  }
+  if (seq !== galSeq) return;
+  const seen = new Set();
+  const entries = [];
+  for (const h of hits) {
+    seen.add(h.id);
+    entries.push({
+      rec: {
+        id: h.id, path: h.path, kind: galKindOf(h.path), thumb: true,
+        taken_at: h.taken_at, backed_at: null, size: null,
+        integrity: null, sha256: null, device_id: null,
+      },
+      snip: h.snippet,
+    });
+  }
+  // 文件名命中（本地全量缓存）：与文字命中去重，上限 200 条防刷屏。
+  const ql = q.toLowerCase();
+  let nameHits = 0;
+  for (const r of galAll || []) {
+    if (nameHits >= 200) break;
+    if (!seen.has(r.id) && r.path.toLowerCase().includes(ql)) {
+      entries.push({ rec: r, snip: null });
+      nameHits++;
+    }
+  }
+  galSearchEntries = entries;
+  galRenderSearch();
+}
+
+// 搜索结果渲染：类型筛选（galKind）只过滤已取回的命中集，不重发请求；
+// 空态沿用既有文案（零命中=「没有找到…」，过滤后为空=「没有符合条件的照片」）。
+function galRenderSearch() {
+  const entries = galSearchEntries || [];
+  galClearUrls(galTileUrls);
+  const main = $("galMain");
+  const filtered = entries.filter((e) => galKindMatch(e.rec));
+  $("galTotal").textContent = `搜索「${galQuery}」· ${filtered.length} 条`;
+  $("galPreviewPane").innerHTML = '<div class="empty">从左侧选择一张照片查看预览</div>';
+  main.innerHTML = "";
+  if (!entries.length) {
+    main.innerHTML = `<div class="empty">没有找到含「${esc(galQuery)}」的照片</div>`;
+    return;
+  }
+  if (!filtered.length) {
+    main.innerHTML = '<div class="empty">没有符合条件的照片</div>';
+    return;
+  }
+  const h = document.createElement("div");
+  h.className = "gal-month";
+  h.textContent = "搜索结果";
+  main.appendChild(h);
+  const grid = document.createElement("div");
+  grid.className = "gal-grid";
+  main.appendChild(grid);
+  for (const e of filtered) grid.appendChild(galTile(e.rec, e.snip));
+}
+
+let galSearchTimer = null;
+$("galSearch").addEventListener("input", () => {
+  clearTimeout(galSearchTimer);
+  galSearchTimer = setTimeout(() => {
+    galQuery = $("galSearch").value.trim();
+    if (galQuery) galDoSearch(galQuery);
+    else galRenderGrid();
+  }, 250);
+});
+$("galCity").addEventListener("change", () => { if (!galQuery) galRenderGrid(); });
+document.querySelectorAll("#galKindChips .gal-kindchip").forEach((b) => {
+  b.addEventListener("click", () => {
+    if (galKind === b.dataset.kind) return;
+    galKind = b.dataset.kind;
+    document.querySelectorAll("#galKindChips .gal-kindchip").forEach((x) =>
+      x.classList.toggle("active", x === b));
+    // 只重渲染不取数：浏览/人物走 galRenderGrid（其内重置队列、哨兵与网格
+    // blob 表）；搜索模式只过滤已取回的命中集，不重发 /gallery/search。
+    if (galQuery) galRenderSearch(); else galRenderGrid();
+  });
+});
+$("galRefresh").addEventListener("click", () => {
+  galAll = null;
+  galPersons = null;
+  galPersonId = null;
+  galPersonPhotos = null;
+  galSearchEntries = null;
+  loadGallery(true);
+});
+
+// ------------------------------------------------------------------ 设置 · 照片智能
+
+function intelStageRow(label, v) {
+  if (!v) return "";
+  return `<div class="intel-stage"><span class="intel-stage-name">${label}</span>` +
+    `<span>已完成 ${v.done || 0} · 待处理 ${v.pending || 0} · 跳过 ${v.skipped || 0} · 失败 ${v.failed || 0}</span></div>`;
+}
+
+function renderIntelStages(st) {
+  const s = (st && st.stages) || {};
+  $("intelStages").innerHTML =
+    intelStageRow("照片信息", s.exif) +
+    intelStageRow("文字识别", s.ocr) +
+    intelStageRow("人物识别", s.face) ||
+    '<div class="empty">暂无分析状态</div>';
+  $("setOcrEnabled").checked = !!st.ocr_enabled;
+  $("setFaceEnabled").checked = !!st.face_enabled;
+}
+
+async function renderIntelSettings() {
+  try {
+    renderIntelStages(await api("/intel/status"));
+  } catch (e) {
+    $("intelStages").innerHTML = '<div class="empty">照片智能状态读取失败</div>';
+  }
+}
+
+async function saveIntelSettings(body) {
+  try {
+    renderIntelStages(await api("/intel/settings", { method: "POST", body }));
+    toast("照片智能设置已保存");
+  } catch (e) {
+    toast("保存失败：" + e.message);
+    renderIntelSettings();
+  }
+}
+
+$("setOcrEnabled").addEventListener("change", (ev) =>
+  saveIntelSettings({ ocr_enabled: ev.target.checked }));
+$("setFaceEnabled").addEventListener("change", (ev) =>
+  saveIntelSettings({ face_enabled: ev.target.checked }));
+$("intelFaceWipe").addEventListener("click", async () => {
+  if (!confirm("确定要清除全部人脸数据吗？\n将删除本机保存的人脸特征和人物分组，不可恢复（照片本身不受影响），并自动关闭人物识别。")) return;
+  try {
+    const r = await api("/intel/face/wipe", { method: "POST", body: {} });
+    toast(`已清除 ${r.faces || 0} 条人脸、${r.persons || 0} 个人物`);
+    galPersons = null;
+    galPersonId = null;
+    galPersonPhotos = null;
+    renderIntelSettings();
+  } catch (e) {
+    toast("清除失败：" + e.message);
+  }
+});
 
 // ------------------------------------------------------------------ go
 

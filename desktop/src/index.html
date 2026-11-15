@@ -74,6 +74,7 @@
       <button class="nav-item" data-page="devices"><span class="nav-ico">▤</span>设备</button>
       <button class="nav-item" data-page="storage"><span class="nav-ico">▣</span>存储</button>
       <button class="nav-item" data-page="records"><span class="nav-ico">▧</span>备份记录</button>
+      <button class="nav-item" data-page="gallery"><span class="nav-ico">▩</span>图库</button>
       <button class="nav-item" data-page="logs"><span class="nav-ico">≣</span>日志</button>
       <button class="nav-item" data-page="settings"><span class="nav-ico">⚙</span>设置</button>
     </nav>
@@ -91,6 +92,30 @@
       <div class="banner" id="autoJoinBanner">
         <span>📱 新手机用同一账号登录后会自动加入同一网络，现在即可发起备份，无需批准。</span>
         <button class="btn btn-ghost btn-sm" id="bannerClose">知道了</button>
+      </div>
+      <!-- 实时备份进度横幅（默认进行中态占位，JS 按 /progress 刷新） -->
+      <div class="bprog idle" id="bprog">
+        <div class="bprog-top">
+          <div class="bprog-ic" id="bprogIc">⏸</div>
+          <div class="bprog-meta">
+            <b id="bprogTitle">当前无备份会话</b>
+            <span id="bprogSub">等待手机发起备份</span>
+          </div>
+        </div>
+        <div class="bprog-file" id="bprogFile" hidden>
+          <div class="bprog-file-row">
+            <div class="ficon" id="bprogFIcon">📄</div>
+            <div class="fmeta">
+              <div class="fname" id="bprogFName">—</div>
+              <div class="fsub">
+                <span id="bprogFBytes">0 / 0 B · 0%</span>
+              </div>
+            </div>
+            <div class="fspeed" id="bprogFSpeed">—</div>
+          </div>
+          <div class="bprog-fbar"><i id="bprogFBar" style="width:0%"></i></div>
+          <div class="bprog-fnote">单文件进度 · 换到下一个文件时重新计算，不累计整批</div>
+        </div>
       </div>
       <div class="cards">
         <div class="card">
@@ -172,6 +197,40 @@
       </div>
     </section>
 
+    <!-- 图库（照片智能：本机分析结果的浏览/检索；记录页管「备没备上」，图库页管「拍了什么、去哪找」） -->
+    <section class="page" id="page-gallery" hidden>
+      <div class="page-head">
+        <h2>图库</h2>
+        <span class="page-sub" id="galTotal"></span>
+        <button class="btn btn-ghost btn-sm" id="galRefresh">刷新</button>
+      </div>
+      <p class="sec-note">全部来自本机离线分析 · 服务端不保存任何分析结果</p>
+      <div class="gal-searchbar">
+        <input id="galSearch" type="text" spellcheck="false"
+               placeholder="搜文件名，或照片中的文字…">
+        <select id="galCity" title="按地点筛选">
+          <option value="all">全部地点</option>
+          <option value="loc">有定位</option>
+          <option value="noloc">无定位</option>
+        </select>
+        <div class="gal-kindchips" id="galKindChips" title="按类型筛选">
+          <button type="button" class="gal-kindchip active" data-kind="">全部</button>
+          <button type="button" class="gal-kindchip" data-kind="image">照片</button>
+          <button type="button" class="gal-kindchip" data-kind="video">视频</button>
+        </div>
+      </div>
+      <div class="gal-persons" id="galPersons" hidden>
+        <div class="gal-persons-title">人物（本机人脸聚类 · 点选只看这个人，再点一次取消）</div>
+        <div class="gal-person-row" id="galPersonRow"></div>
+      </div>
+      <div class="gal-layout">
+        <div class="gal-main" id="galMain"><div class="empty">加载中…</div></div>
+        <div class="preview-pane" id="galPreviewPane">
+          <div class="empty">从左侧选择一张照片查看预览</div>
+        </div>
+      </div>
+    </section>
+
     <!-- 日志 -->
     <section class="page" id="page-logs" hidden>
       <div class="page-head">
@@ -210,6 +269,22 @@
           <button class="btn btn-danger-ghost" type="button" id="setLogout">退出登录</button>
         </div>
       </form>
+      <div class="card wide intel-settings">
+        <div class="card-title">照片智能（本机离线分析 · 结果只存这台电脑）</div>
+        <div id="intelStages"><div class="empty">加载中…</div></div>
+        <label class="fld fld-check">
+          <input id="setOcrEnabled" type="checkbox">
+          <span>文字识别（OCR）— 识别照片里的文字，图库页可搜</span>
+        </label>
+        <label class="fld fld-check">
+          <input id="setFaceEnabled" type="checkbox">
+          <span>人物识别 — 本机人脸聚类，图库页按人物找照片</span>
+        </label>
+        <div class="row-gap">
+          <button class="btn btn-danger-ghost btn-sm" type="button" id="intelFaceWipe">清除全部人脸数据</button>
+          <span class="hint">删除本机保存的人脸特征与人物分组，不可恢复；照片本身不受影响。清除后人物识别会自动关闭。</span>
+        </div>
+      </div>
       <div class="card wide about">
         <div class="card-title">关于</div>
         <div class="kv" id="aboutKv"></div>
