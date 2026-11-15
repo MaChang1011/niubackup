@@ -32,6 +32,8 @@ object SecureStore {
     const val KEY_USER_ID = "user_id"
     const val KEY_DEVICE_ID = "device_id"
     const val KEY_ACCOUNT = "account"
+    const val KEY_PC_PUBKEY = "pc_pubkey"
+    const val KEY_DEV_DEVICE_TOKEN = "dev_device_token"
     const val KEY_NETWORK_SECRET = "network_secret"
 
     private fun key(): SecretKey {
@@ -88,6 +90,7 @@ object SecureStore {
             .remove(KEY_ACCESS_EXPIRES_AT)
             .remove(KEY_DEVICE_TOKEN).remove(KEY_USER_ID).remove(KEY_DEVICE_ID)
             .remove(KEY_ACCOUNT).remove(KEY_NETWORK_SECRET)
+            .remove(KEY_PC_PUBKEY)
             .apply()
     }
 }

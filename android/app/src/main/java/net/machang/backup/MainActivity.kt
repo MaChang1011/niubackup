@@ -63,6 +63,7 @@ class MainActivity : Activity() {
     private lateinit var progressFile: TextView
     private lateinit var progressSize: TextView
     private lateinit var progressBar: Ui.ProgressBarView
+    private lateinit var progressSpeed: TextView
     private lateinit var pauseButton: Button
 
     /** The manual session's client while one runs (null otherwise), so
@@ -71,10 +72,17 @@ class MainActivity : Activity() {
     @Volatile
     private var runningClient: BackupClient? = null
     private lateinit var sessionLine: TextView
+    private lateinit var bgBatteryLine: TextView
+    private lateinit var bgAutostartLine: TextView
     private lateinit var logView: TextView
 
     private val condDots = HashMap<String, View>()
     private val handler = Handler(Looper.getMainLooper())
+
+    /** Single reused thread for the 2 s conditions poll (its route-cost
+     *  JNI call): the poll used to spawn a fresh thread every 2 s
+     *  (walkthrough #29). */
+    private val condExecutor = java.util.concurrent.Executors.newSingleThreadExecutor()
     private var poller: Runnable? = null
 
     private fun prefs() = getSharedPreferences(PREFS, MODE_PRIVATE)
@@ -82,6 +90,9 @@ class MainActivity : Activity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         buildUi()
+        // Receipt verification pins the account's PC key (walkthrough
+        // #2); load it into ReceiptStore for this process.
+        ReceiptStore.refreshPinnedPubkey(this)
         AppLog.listener = { _ -> runOnUiThread { renderLog() } }
         renderLog()
         requestStoragePermissions()
@@ -106,7 +117,34 @@ class MainActivity : Activity() {
     override fun onResume() {
         super.onResume()
         refreshStatusCard()
+        refreshBackgroundHints()
         startPolling()
+    }
+
+    /** Turning auto-backup on is the one moment the user is thinking
+     *  about background runs: if the app is still battery-optimised,
+     *  offer the system whitelist request right there. Declining is
+     *  fine — the hint row under the toggle stays as the way back. */
+    private fun maybePromptBatteryWhitelist() {
+        if (BackgroundKeepAlive.isBatteryWhitelisted(this)) return
+        android.app.AlertDialog.Builder(this)
+            .setTitle("允许后台运行")
+            .setMessage("自动备份需要在后台长期运行，系统电池优化可能会把它杀掉。建议把牛备设为不受电池优化限制，这样充电 + WiFi 时能按时自动备份。")
+            .setNegativeButton("以后再说", null)
+            .setPositiveButton("去设置") { _, _ ->
+                BackgroundKeepAlive.openBatterySettings(this)
+            }
+            .show()
+    }
+
+    private fun refreshBackgroundHints() {
+        if (!::bgBatteryLine.isInitialized) return
+        bgBatteryLine.text =
+            if (BackgroundKeepAlive.isBatteryWhitelisted(this)) {
+                "电池优化：已豁免，后台不易被省电杀掉 ✓"
+            } else {
+                "电池优化：未豁免，自动备份可能被省电限制，点此设置 ›"
+            }
     }
 
     override fun onPause() {
@@ -161,8 +199,12 @@ class MainActivity : Activity() {
             progressCard.visibility = View.VISIBLE
             val path = BackupProgress.currentPath ?: ""
             progressFile.text = path.substringAfterLast('/').ifEmpty { "准备中…" }
-            progressSize.text = "${BackupProgress.percent}%"
+            // Prototype 口径: the file row's right side is bytes done/total;
+            // the percent lives in the badge and the bar.
+            progressSize.text =
+                "${Ui.humanSize(BackupProgress.fileBytesDone)} / ${Ui.humanSize(BackupProgress.fileBytesTotal)}"
             progressBar.setPercent(BackupProgress.percent)
+            progressSpeed.text = speedLine()
             progressBadgeSlot.removeAllViews()
             progressBadgeSlot.addView(
                 Ui.badge(this, "备份中 · ${BackupProgress.percent}%", Ui.StatusKind.RUN)
@@ -185,6 +227,27 @@ class MainActivity : Activity() {
         sessionLine.text =
             prefs().getString(KEY_LAST_SESSION, "暂无记录 — 完成一次备份后显示摘要")
                 ?: "暂无记录 — 完成一次备份后显示摘要"
+    }
+
+
+    /** 「8.4 MB/s · 当前文件剩余约 1 分钟」; empty while no rate sample yet. */
+    private fun speedLine(): String {
+        val bps = BackupProgress.speedBps
+        if (bps <= 0) return ""
+        val rate = if (bps < 1024 * 1024) {
+            "%.0f KB/s".format(bps / 1024.0)
+        } else {
+            "%.1f MB/s".format(bps / 1024.0 / 1024)
+        }
+        val left = BackupProgress.fileBytesTotal - BackupProgress.fileBytesDone
+        if (left <= 0) return rate
+        val etaSec = (left / bps).toLong()
+        val eta = when {
+            etaSec < 90 -> "约 1 分钟"
+            etaSec < 3600 -> "约 ${(etaSec + 59) / 60} 分钟"
+            else -> "约 ${etaSec / 3600} 小时 ${(etaSec % 3600 + 59) / 60} 分钟"
+        }
+        return "$rate · 当前文件剩余$eta"
     }
 
     // ------------------------------------------------------- conditions UI
@@ -216,7 +279,7 @@ class MainActivity : Activity() {
         val charging = isCharging()
         val wifi = isOnWifi()
         val idle = isIdle()
-        thread(name = "cond") {
+        condExecutor.execute {
             val direct = try {
                 EasyTierBridge.peerRouteCost(PcConn.pcHost(this)) == 1
             } catch (t: Throwable) {
@@ -344,7 +407,7 @@ class MainActivity : Activity() {
                 append("上次备份: ")
                 append(SimpleDateFormat("HH:mm", Locale.US).format(Date()))
                 if (stoppedByPause) append(" · 已暂停")
-                append(" · 成功 ${client.lastOkCount} 个 · ${fmtBytes(client.lastBytesSent)}")
+                append(" · 成功 ${client.lastOkCount} 个 · ${Ui.humanSize(client.lastBytesSent)}")
                 if (failures > 0) append(" · 失败 $failures 个")
                 if (client.lastSkippedCount > 0) append(" · 跳过 ${client.lastSkippedCount} 个无法读取")
             }
@@ -378,12 +441,6 @@ class MainActivity : Activity() {
         refreshSessionLine()
     }
 
-    private fun fmtBytes(b: Long): String = when {
-        b < 1024 -> "$b B"
-        b < 1024 * 1024 -> "%.1f KB".format(b / 1024.0)
-        b < 1024L * 1024 * 1024 -> "%.1f MB".format(b / 1024.0 / 1024)
-        else -> "%.2f GB".format(b / 1024.0 / 1024 / 1024)
-    }
 
     // ------------------------------------------------------------------ UI
 
@@ -488,6 +545,11 @@ class MainActivity : Activity() {
             addView(fileRow)
             progressBar = Ui.progressBar(this@MainActivity, Ui.RUN)
             addView(progressBar)
+            progressSpeed = TextView(this@MainActivity).apply {
+                textSize = 11.5f
+                setTextColor(Ui.SLATE)
+            }
+            addView(progressSpeed, Ui.spaced(Ui.matchWrap(), 7, this@MainActivity))
             pauseButton = Ui.ghostButton(this@MainActivity, "暂停备份").apply {
                 setOnClickListener { onPauseBackup() }
             }
@@ -523,6 +585,7 @@ class MainActivity : Activity() {
                     prefs().edit().putBoolean(KEY_AUTO, checked).apply()
                     AutoBackupWorker.setEnabled(this@MainActivity, checked)
                     AppLog.log(if (checked) "自动备份已开启" else "自动备份已关闭")
+                    if (checked) maybePromptBatteryWhitelist()
                 }
             }
             addView(autoBox, Ui.spaced(Ui.matchWrap(), 2, this@MainActivity))
@@ -556,6 +619,22 @@ class MainActivity : Activity() {
                 )
             }
             addView(condRow)
+            bgBatteryLine = Ui.subText(this@MainActivity).apply {
+                setTextColor(Ui.BRAND_600)
+                setOnClickListener {
+                    BackgroundKeepAlive.openBatterySettings(this@MainActivity)
+                }
+            }
+            addView(bgBatteryLine, Ui.spaced(Ui.matchWrap(), 8, this@MainActivity))
+            bgAutostartLine = Ui.subText(this@MainActivity).apply {
+                setTextColor(Ui.BRAND_600)
+                text = "国产手机还需允许「自启动 / 后台运行」，点此打开设置 ›"
+                setOnClickListener {
+                    BackgroundKeepAlive.openAutostartSettings(this@MainActivity)
+                }
+            }
+            addView(bgAutostartLine, Ui.spaced(Ui.matchWrap(), 4, this@MainActivity))
+            refreshBackgroundHints()
         })
 
         // ---- 日志 card (latest lines only)

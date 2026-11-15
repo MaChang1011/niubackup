@@ -5,21 +5,28 @@ import android.app.AlertDialog
 import android.content.Intent
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import android.graphics.Canvas
 import android.graphics.Color
+import android.graphics.Paint
+import android.graphics.Path
 import android.media.MediaMetadataRetriever
 import android.os.Bundle
 import android.os.Environment
 import android.os.Handler
 import android.os.Looper
+import android.text.Editable
 import android.text.TextUtils
+import android.text.TextWatcher
 import android.util.LruCache
 import android.view.Gravity
 import android.view.View
 import android.view.ViewGroup
 import android.widget.BaseAdapter
 import android.widget.Button
+import android.widget.EditText
 import android.widget.FrameLayout
 import android.widget.GridView
+import android.widget.HorizontalScrollView
 import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.TextView
@@ -27,6 +34,7 @@ import android.widget.Toast
 import java.io.File
 import java.util.concurrent.Executors
 import kotlin.concurrent.thread
+import org.json.JSONObject
 
 /**
  * 文件库 page (design §6.1 + approved mockup v1.1): DCIM as a thumbnail grid,
@@ -90,6 +98,27 @@ class LibraryActivity : Activity() {
     private lateinit var selCount: TextView
     private lateinit var safetyCard: LinearLayout
     private lateinit var safetyText: TextView
+    private lateinit var personsWrap: LinearLayout
+    private lateinit var personsRow: LinearLayout
+    /** 人物条渲染代次：异步头像回填只认最新一次渲染（与网格 bind 的 tag 守卫同口径）。 */
+    private var personsGen = 0
+    private lateinit var chipsOuter: LinearLayout
+    // ---- 手机搜电脑记录（fs SEARCH）：能力位由 refreshDiff 的连接
+    // 学到（hasSearch），老接收端 / 取不到时 searchWrap 整块隐藏。
+    private lateinit var searchWrap: LinearLayout
+    private lateinit var searchInput: EditText
+    private lateinit var searchKindRow: LinearLayout
+    private lateinit var cityChip: TextView
+    private var searchCapable = false
+    private var searchMode = false
+    private var searchKind = ""
+    private var searchCity = ""
+    private var searchLoc = 0
+    private var searchCities: List<FsClient.CityCount> = emptyList()
+    private var allSearchItems: List<Item> = emptyList()
+    private var searchHitsByPath: Map<String, FsClient.SearchHit> = emptyMap()
+    private var searchGen = 0
+    private val searchDebounce = Runnable { runSearch() }
     private lateinit var gridView: GridView
     private lateinit var prevPageBtn: Button
     private lateinit var nextPageBtn: Button
@@ -127,9 +156,13 @@ class LibraryActivity : Activity() {
         override fun sizeOf(key: String, value: Bitmap): Int = value.byteCount / 1024
     }
 
+    /** "pc:" keys with a THUMB fetch currently running (bind guard). */
+    private val pcThumbInFlight = HashSet<String>()
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         val page = Ui.page(this, Ui.Page.LIBRARY, "文件库")
+        ReceiptStore.refreshPinnedPubkey(this)
         val col = page.content
 
         // ---- selection-mode action bar: lives at the top of the CONTENT
@@ -171,12 +204,68 @@ class LibraryActivity : Activity() {
             })
         }
         col.addView(selBar)
+
+        // ---- 手机搜电脑记录（fs SEARCH，原型外增补）：搜索框 +
+        // 类型 chips + 地点 chip，位于人物条之上。能力位在
+        // refreshDiff 里学到后才整块显示（见 searchCapable）。
+        searchWrap = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            visibility = View.GONE
+            setPadding(Ui.dp(this@LibraryActivity, 16), Ui.dp(this@LibraryActivity, Ui.PAGE_TOP),
+                Ui.dp(this@LibraryActivity, 16), Ui.dp(this@LibraryActivity, 2))
+            val row1 = LinearLayout(this@LibraryActivity).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+            }
+            searchInput = Ui.field(this@LibraryActivity, "搜照片里的文字、文件名").apply {
+                isSingleLine = true
+                addTextChangedListener(object : TextWatcher {
+                    override fun beforeTextChanged(s: CharSequence?, a: Int, b: Int, c: Int) {}
+                    override fun onTextChanged(s: CharSequence?, a: Int, b: Int, c: Int) {}
+                    override fun afterTextChanged(s: Editable?) {
+                        main.removeCallbacks(searchDebounce)
+                        main.postDelayed(searchDebounce, 300)
+                    }
+                })
+            }
+            row1.addView(searchInput, LinearLayout.LayoutParams(
+                0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+            val clearBtn = TextView(this@LibraryActivity).apply {
+                text = "清空"
+                textSize = 12.5f
+                setTextColor(Ui.BRAND_600)
+                typeface = Ui.font(600)
+                isClickable = true
+                setPadding(Ui.dp(this@LibraryActivity, 10), 0, 0, 0)
+                setOnClickListener { clearSearch() }
+            }
+            row1.addView(clearBtn)
+            addView(row1)
+            val row2 = LinearLayout(this@LibraryActivity).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+            }
+            searchKindRow = LinearLayout(this@LibraryActivity).apply {
+                orientation = LinearLayout.HORIZONTAL
+            }
+            row2.addView(searchKindRow)
+            cityChip = Ui.filterChip(this@LibraryActivity, "地点 · 全部", false)
+            cityChip.setOnClickListener { showCityDialog() }
+            row2.addView(cityChip, LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply { leftMargin = Ui.dp(this@LibraryActivity, 6) })
+            addView(row2, LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply { topMargin = Ui.dp(this@LibraryActivity, 8) })
+        }
+        col.addView(searchWrap)
+        buildSearchKindChips()
         page.headerRight.addView(Ui.xsButton(this, "刷新").apply {
             setOnClickListener { refresh() }
         })
 
         // ---- filter chips + count
-        val chipsOuter = LinearLayout(this).apply {
+        chipsOuter = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
             setPadding(Ui.dp(this@LibraryActivity, 16), Ui.dp(this@LibraryActivity, Ui.PAGE_TOP),
@@ -193,6 +282,33 @@ class LibraryActivity : Activity() {
         chipsOuter.addView(countView)
         col.addView(chipsOuter)
         buildChips()
+
+        // ---- 照片智能三期：人物条（原型 §05 第四屏）。数据来自 fs
+        // PERSONS（refreshDiff 里与 LIST 同一条连接顺带取）；没有
+        // 人物、或对端是老接收端时整条保持隐藏，这里只建空壳。
+        personsWrap = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            visibility = View.GONE
+            setPadding(Ui.dp(this@LibraryActivity, 16), Ui.dp(this@LibraryActivity, 8),
+                Ui.dp(this@LibraryActivity, 16), Ui.dp(this@LibraryActivity, 2))
+            addView(TextView(this@LibraryActivity).apply {
+                text = "人物"
+                textSize = 12f
+                setTextColor(Ui.SLATE)
+                typeface = Ui.font(700)
+            })
+            val scroll = HorizontalScrollView(this@LibraryActivity).apply {
+                isHorizontalScrollBarEnabled = false
+            }
+            personsRow = LinearLayout(this@LibraryActivity).apply {
+                orientation = LinearLayout.HORIZONTAL
+            }
+            scroll.addView(personsRow)
+            addView(scroll, LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply { topMargin = Ui.dp(this@LibraryActivity, 6) })
+        }
+        col.addView(personsWrap)
 
         statusView = TextView(this).apply {
             text = "正在读取本地文件索引…"
@@ -390,6 +506,10 @@ class LibraryActivity : Activity() {
         val target = (pageIndex + delta).coerceIn(0, totalPages() - 1)
         if (target == pageIndex) return
         pageIndex = target
+        if (searchMode) {
+            applySearchPage()
+            return
+        }
         // Recompute just this page from the cached sources (index SQL
         // page + last receipts/live snapshots) — no rescan, no refetch.
         thread(name = "library-page") {
@@ -514,10 +634,21 @@ class LibraryActivity : Activity() {
         return list.subList(start, minOf(list.size, start + PAGE_SIZE))
     }
 
-    /** Render one computed page (main thread). */
+    /** LIST 视图的页面渲染入口：搜索态下不让后台刷新把网格冲回 LIST。 */
     private fun applyPage(data: PageData) {
+        if (searchMode) return
+        renderPage(data)
+    }
+
+    /** Render one computed page (main thread). LIST 与搜索结果共用。 */
+    private fun renderPage(data: PageData) {
         totalCount = data.total
         pageItems = data.items
+        emptyView.text = if (searchMode) {
+            "没有匹配的结果。\n换个关键词，或放宽类型 / 地点筛选试试。"
+        } else {
+            "没有可显示的文件。\n完成一次备份后，这里会显示每个文件的备份状态。"
+        }
         emptyView.visibility = if (data.total == 0) View.VISIBLE else View.GONE
         (gridView.adapter as BaseAdapter).notifyDataSetChanged()
         updateCount()
@@ -562,11 +693,16 @@ class LibraryActivity : Activity() {
 
         val mergedReceipts = ReceiptStore.loadMerged(filesDir)
         var live: List<FsClient.Record>? = null
+        var persons: List<FsClient.Person>? = null
         try {
             val fs = PcConn.createFsClient(this)
             if (fs != null) {
                 fs.connect()
                 live = fs.list()
+                if (fs.hasSearch()) searchCapable = true
+                // 三期人物与 LIST 同一条连接顺带取；persons() 的失败
+                // 在 FsClient 内收敛为 null，不牵连 live 的结果。
+                if (fs.hasIntel()) persons = fs.persons()
                 fs.close()
             }
         } catch (t: Throwable) {
@@ -591,7 +727,11 @@ class LibraryActivity : Activity() {
             val alive = rows.keys + mergedReceipts.keys + liveMap.keys
             selected.retainAll(alive)
             selectionInfo.keys.retainAll(alive)
-            statusView.text = if (liveOk) "电脑记录为实时" else "电脑离线（按回执判断）"
+            if (searchCapable) searchWrap.visibility = View.VISIBLE
+            if (!searchMode) {
+                statusView.text = if (liveOk) "电脑记录为实时" else "电脑离线（按回执判断）"
+            }
+            renderPersons(persons)
             applyPage(page)
             updateSelectionUi()
         }
@@ -711,7 +851,7 @@ class LibraryActivity : Activity() {
         val bytes = chosen.sumOf { it.size }
         selCount.text = "已选 ${chosen.size} 项"
         safetyText.text = "所选 ${chosen.size} 项中 $verified 项持有已验证回执，预计释放 " +
-            "${fmtSize(bytes)}。点「释放空间」时将逐项复核回执与电脑记录，未通过校验的文件会自动排除、不会删除。"
+            "${Ui.humanSize(bytes)}。点「释放空间」时将逐项复核回执与电脑记录，未通过校验的文件会自动排除、不会删除。"
     }
 
     private fun onItemTap(item: Item) {
@@ -843,7 +983,7 @@ class LibraryActivity : Activity() {
         thread(name = "library-download") {
             try {
                 val fs = PcConn.createFsClient(this) ?: throw IllegalStateException("无设备身份")
-                val tmp = fs.download(item.path, item.size, File(cacheDir, "restore-tmp")) { done, total ->
+                val tmp = fs.download(item.path, item.size, item.sha, File(cacheDir, "restore-tmp")) { done, total ->
                     val pct = if (total > 0) (done * 100 / total).toInt() else 0
                     if (downloadPct[item.path] != pct) {
                         downloadPct[item.path] = pct
@@ -871,6 +1011,206 @@ class LibraryActivity : Activity() {
                 }
             }
         }
+    }
+
+    // ------------------------------------------------- 手机搜电脑记录（fs SEARCH）
+
+    /** 搜索态判定：关键词非空，或任一筛选偏离默认。 */
+    private fun isSearchActive(): Boolean =
+        searchInput.text.toString().isNotBlank() || searchKind.isNotEmpty() ||
+            searchCity.isNotEmpty() || searchLoc != 0
+
+    private fun buildSearchKindChips() {
+        searchKindRow.removeAllViews()
+        val kinds = listOf("" to "全部", "image" to "照片", "video" to "视频")
+        for ((kind, label) in kinds) {
+            val chip = Ui.filterChip(this, label, searchKind == kind)
+            chip.setOnClickListener {
+                if (searchKind != kind) {
+                    searchKind = kind
+                    buildSearchKindChips()
+                    scheduleSearch()
+                }
+            }
+            searchKindRow.addView(chip, LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply { rightMargin = Ui.dp(this@LibraryActivity, 6) })
+        }
+    }
+
+    private fun cityChipLabel(): String = when {
+        searchCity.isNotEmpty() -> "地点 · $searchCity"
+        searchLoc == 1 -> "地点 · 有定位"
+        searchLoc == 2 -> "地点 · 无定位"
+        else -> "地点 · 全部"
+    }
+
+    /** filterChip 的选中样式在创建时定死，换标签时按原位重建。 */
+    private fun updateCityChip() {
+        val parent = cityChip.parent as? ViewGroup ?: return
+        val lp = cityChip.layoutParams as LinearLayout.LayoutParams
+        val idx = parent.indexOfChild(cityChip)
+        parent.removeView(cityChip)
+        cityChip = Ui.filterChip(this, cityChipLabel(),
+            searchLoc != 0 || searchCity.isNotEmpty())
+        cityChip.setOnClickListener { showCityDialog() }
+        parent.addView(cityChip, idx, lp)
+    }
+
+    /** 地点单选：全部地点 / 有定位 / 无定位 + 最近一次响应的城市计数。 */
+    private fun showCityDialog() {
+        val labels = ArrayList<String>()
+        labels += "全部地点"
+        labels += "有定位"
+        labels += "无定位"
+        for (cc in searchCities) labels += "${cc.city}（${cc.count}）"
+        val checked = when {
+            searchCity.isNotEmpty() ->
+                3 + searchCities.indexOfFirst { it.city == searchCity }.coerceAtLeast(0)
+            searchLoc == 1 -> 1
+            searchLoc == 2 -> 2
+            else -> 0
+        }
+        AlertDialog.Builder(this)
+            .setTitle("地点")
+            .setSingleChoiceItems(labels.toTypedArray(), checked) { dlg, which ->
+                when {
+                    which == 0 -> { searchCity = ""; searchLoc = 0 }
+                    which == 1 -> { searchCity = ""; searchLoc = 1 }
+                    which == 2 -> { searchCity = ""; searchLoc = 2 }
+                    else -> { searchCity = searchCities[which - 3].city; searchLoc = 0 }
+                }
+                dlg.dismiss()
+                updateCityChip()
+                scheduleSearch()
+            }
+            .setNegativeButton("取消", null)
+            .show()
+    }
+
+    private fun scheduleSearch() {
+        main.removeCallbacks(searchDebounce)
+        main.postDelayed(searchDebounce, 300)
+    }
+
+    /**
+     * 跑一次 SEARCH 并切到搜索态渲染。关键词与筛选都回到默认时退出
+     * 搜索态（见 [exitSearchMode]）。结果按 PersonActivity 的口径转
+     * Item：本机有原件 = 已备份、本机没有 = 仅PC有——网格渲染、
+     * 缩略图（本地解码 / PC THUMB）与预览 extras 因此与人物页同路，
+     * 不另写一套。
+     */
+    private fun runSearch() {
+        if (!searchCapable) return
+        if (!isSearchActive()) {
+            exitSearchMode()
+            return
+        }
+        val gen = ++searchGen
+        val q = searchInput.text.toString().trim()
+        val kind = searchKind
+        val city = searchCity
+        val loc = searchLoc
+        if (!searchMode) {
+            searchMode = true
+            applySearchChrome()
+        }
+        statusView.text = "正在搜索电脑记录…"
+        thread(name = "library-search") {
+            var result: FsClient.SearchResult? = null
+            try {
+                val fs = PcConn.createFsClient(this)
+                if (fs != null) {
+                    try {
+                        result = fs.search(q, kind, city, loc, 200)
+                    } finally {
+                        fs.close()
+                    }
+                }
+            } catch (t: Throwable) {
+                result = null
+            }
+            val r = result
+            main.post {
+                if (gen != searchGen || !searchMode) return@post
+                if (r == null) {
+                    statusView.text = "搜索失败：电脑不在线，或接收端版本较旧。"
+                    allSearchItems = emptyList()
+                    searchHitsByPath = emptyMap()
+                    applySearchPage()
+                    return@post
+                }
+                searchCities = r.cities
+                updateCityChip()
+                val byPath = HashMap<String, FsClient.SearchHit>()
+                val items = ArrayList<Item>()
+                for (h in r.hits) {
+                    byPath[h.path] = h
+                    items += hitToItem(h)
+                }
+                searchHitsByPath = byPath
+                allSearchItems = items
+                pageIndex = 0
+                statusView.text = "共 ${r.total} 条 · 来自电脑记录"
+                applySearchPage()
+            }
+        }
+    }
+
+    private fun hitToItem(h: FsClient.SearchHit): Item {
+        val f = File(dcimDir(), h.path)
+        val isLocal = f.isFile
+        val live = lastLiveMap[h.path]
+        return Item(
+            h.path,
+            if (isLocal) f.length() else (live?.size ?: -1),
+            live?.sha256,
+            local = isLocal,
+            status = if (isLocal) Status.BACKED else Status.PC_ONLY,
+            receiptVerified = false,
+            liveIntegrity = live?.integrity
+        )
+    }
+
+    /** 搜索结果分页渲染（与 LIST 共用 pager 与 [renderPage]）。 */
+    private fun applySearchPage() {
+        val total = allSearchItems.size
+        val pages = if (total <= 0) 1 else (total + PAGE_SIZE - 1) / PAGE_SIZE
+        if (pageIndex > pages - 1) pageIndex = pages - 1
+        if (pageIndex < 0) pageIndex = 0
+        val start = pageIndex * PAGE_SIZE
+        val slice = if (start >= total) emptyList()
+        else allSearchItems.subList(start, minOf(total, start + PAGE_SIZE))
+        renderPage(PageData(total, slice))
+    }
+
+    private fun exitSearchMode() {
+        if (!searchMode) return
+        searchMode = false
+        searchGen++
+        allSearchItems = emptyList()
+        searchHitsByPath = emptyMap()
+        applySearchChrome()
+        refresh()
+    }
+
+    /** 清空关键词与全部筛选，回到 LIST 视图。 */
+    private fun clearSearch() {
+        searchInput.setText("")
+        if (searchKind.isNotEmpty() || searchCity.isNotEmpty() || searchLoc != 0) {
+            searchKind = ""
+            searchCity = ""
+            searchLoc = 0
+            buildSearchKindChips()
+            updateCityChip()
+        }
+        main.removeCallbacks(searchDebounce)
+        exitSearchMode()
+    }
+
+    /** 搜索态隐藏 LIST 的筛选 chips：两套筛选语义不同，同屏会打架。 */
+    private fun applySearchChrome() {
+        chipsOuter.visibility = if (searchMode) View.GONE else View.VISIBLE
     }
 
     // ------------------------------------------------------------ §6.4 flow
@@ -933,7 +1273,7 @@ class LibraryActivity : Activity() {
             return
         }
         val sb = StringBuilder()
-        sb.append("将删除本机上的 ${list.size} 个文件（共 ${fmtSize(totalBytes)}），")
+        sb.append("将删除本机上的 ${list.size} 个文件（共 ${Ui.humanSize(totalBytes)}），")
         sb.append("它们已完整备份到你的电脑（${PcConn.pcHost(this)} 的备份目录）。")
         sb.append("删除后可随时从电脑下载回手机。")
         if (!checkedLive) {
@@ -989,6 +1329,157 @@ class LibraryActivity : Activity() {
         refresh()
     }
 
+    // ------------------------------------------------------------ 人物条（三期）
+
+    /**
+     * 渲染人物条：null（老接收端 / 取数失败）与空列表都整条隐藏。
+     * 头像 = 封面照片 THUMB 里按人脸 bbox 裁出的脸、裁成圆形；裁
+     * 不到时保留色块 + 首字占位（原型 §05 的占位口径）。
+     */
+    private fun renderPersons(persons: List<FsClient.Person>?) {
+        if (persons.isNullOrEmpty()) {
+            personsWrap.visibility = View.GONE
+            return
+        }
+        val gen = ++personsGen
+        personsRow.removeAllViews()
+        val palette = intArrayOf(
+            Ui.BRAND_600, Color.rgb(0xB7, 0x79, 0x1F), Color.rgb(0x5B, 0x7C, 0x99),
+            Color.rgb(0x7A, 0x5C, 0x9E), Color.rgb(0x3E, 0x7C, 0x59))
+        persons.forEachIndexed { idx, p ->
+            personsRow.addView(personCell(p, palette[idx % palette.size], gen))
+        }
+        personsWrap.visibility = View.VISIBLE
+    }
+
+    private fun personCell(p: FsClient.Person, color: Int, gen: Int): View {
+        val cell = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER_HORIZONTAL
+            setPadding(Ui.dp(this@LibraryActivity, 6), Ui.dp(this@LibraryActivity, 2),
+                Ui.dp(this@LibraryActivity, 6), Ui.dp(this@LibraryActivity, 2))
+            isClickable = true
+            setOnClickListener {
+                startActivity(Intent(this@LibraryActivity, PersonActivity::class.java)
+                    .putExtra(PersonActivity.EXTRA_ID, p.id)
+                    .putExtra(PersonActivity.EXTRA_NAME, p.name ?: "")
+                    .putExtra(PersonActivity.EXTRA_COUNT, p.count))
+            }
+        }
+        val frame = FrameLayout(this).apply {
+            background = Ui.circleDrawable(this@LibraryActivity, color)
+        }
+        val img = ImageView(this).apply { scaleType = ImageView.ScaleType.CENTER_CROP }
+        frame.addView(img, FrameLayout.LayoutParams(
+            FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT))
+        val letter = TextView(this).apply {
+            text = p.name?.firstOrNull()?.toString() ?: "?"
+            setTextColor(Color.WHITE)
+            textSize = 16f
+            typeface = Ui.font(800)
+            gravity = Gravity.CENTER
+        }
+        frame.addView(letter, FrameLayout.LayoutParams(
+            FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT))
+        cell.addView(frame, LinearLayout.LayoutParams(
+            Ui.dp(this, 40), Ui.dp(this, 40)))
+        cell.addView(TextView(this).apply {
+            text = p.name ?: "未命名"
+            textSize = 11f
+            setTextColor(Ui.INK)
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
+            gravity = Gravity.CENTER
+        }, LinearLayout.LayoutParams(
+            Ui.dp(this, 56), ViewGroup.LayoutParams.WRAP_CONTENT
+        ).apply { topMargin = Ui.dp(this@LibraryActivity, 3) })
+        cell.addView(TextView(this).apply {
+            text = "${p.count} 张"
+            textSize = 10f
+            setTextColor(Ui.SLATE)
+            gravity = Gravity.CENTER
+        })
+        if (p.coverPath != null) loadPersonAvatar(p, gen) { bmp ->
+            img.setImageBitmap(circleCrop(bmp))
+            letter.visibility = View.GONE
+        }
+        return cell
+    }
+
+    /** 封面 THUMB → 人脸裁切位图（后台，与网格缩略图共用 thumbIo 线程池）。 */
+    private fun loadPersonAvatar(p: FsClient.Person, gen: Int, cb: (Bitmap) -> Unit) {
+        val path = p.coverPath ?: return
+        thumbIo.execute {
+            var bmp: Bitmap? = null
+            try {
+                val fs = PcConn.createFsClient(this@LibraryActivity)
+                if (fs != null) {
+                    try {
+                        val bytes = fs.thumb(path)
+                        if (bytes != null) {
+                            val full = BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
+                            if (full != null) bmp = cropFaceRegion(full, p)
+                        }
+                    } finally {
+                        fs.close()
+                    }
+                }
+            } catch (t: Throwable) {
+                // 头像取不到就保留占位，不报错。
+            }
+            val got = bmp
+            if (got != null) main.post { if (gen == personsGen) cb(got) }
+        }
+    }
+
+    /**
+     * 按 faces.bbox（原图坐标）+ 原图尺寸换算比例，在 THUMB 位图上
+     * 裁脸：以脸框中心取 max(宽, 高)×1.8 的正方形并夹回图内；
+     * bbox / 尺寸缺失或坏了时退回中央正方形裁切。
+     */
+    private fun cropFaceRegion(full: Bitmap, p: FsClient.Person): Bitmap {
+        val w = full.width
+        val h = full.height
+        var side = minOf(w, h)
+        var cx = w / 2f
+        var cy = h / 2f
+        try {
+            val bbox = p.coverBbox?.let { JSONObject(it) }
+            val iw = p.coverWidth ?: 0
+            val ih = p.coverHeight ?: 0
+            if (bbox != null && iw > 0 && ih > 0) {
+                val fx = bbox.getDouble("x") / iw
+                val fy = bbox.getDouble("y") / ih
+                val fw = bbox.getDouble("w") / iw
+                val fh = bbox.getDouble("h") / ih
+                cx = ((fx + fw / 2) * w).toFloat()
+                cy = ((fy + fh / 2) * h).toFloat()
+                side = (maxOf(fw * w, fh * h) * 1.8).toInt()
+                    .coerceIn(16, maxOf(w, h))
+            }
+        } catch (t: Throwable) {
+            // bbox 解析失败：中央裁切兜底。
+        }
+        val x = (cx - side / 2).toInt().coerceIn(0, maxOf(0, w - side))
+        val y = (cy - side / 2).toInt().coerceIn(0, maxOf(0, h - side))
+        val s = minOf(side, w - x, h - y).coerceAtLeast(1)
+        return Bitmap.createBitmap(full, x, y, s, s)
+    }
+
+    /** 正方形位图裁成圆形（头像用）。 */
+    private fun circleCrop(src: Bitmap): Bitmap {
+        val size = minOf(src.width, src.height)
+        val out = Bitmap.createBitmap(size, size, Bitmap.Config.ARGB_8888)
+        val canvas = Canvas(out)
+        val clip = Path().apply {
+            addCircle(size / 2f, size / 2f, size / 2f, Path.Direction.CW)
+        }
+        canvas.clipPath(clip)
+        canvas.drawBitmap(src, (size - src.width) / 2f, (size - src.height) / 2f,
+            Paint(Paint.ANTI_ALIAS_FLAG))
+        return out
+    }
+
     // ------------------------------------------------------------ thumbnails
 
     private fun bindThumbnail(item: Item, image: ImageView) {
@@ -999,7 +1490,15 @@ class LibraryActivity : Activity() {
             return
         }
         image.setImageResource(android.R.drawable.ic_menu_gallery)
-        if (!item.local) return // PC-only: no local bytes to decode; placeholder stays.
+        if (!item.local) {
+            // PC-only (§7.1): no local bytes to decode — fetch the
+            // PC-generated thumbnail over the fs channel instead of
+            // leaving the placeholder forever (walkthrough #30; the
+            // same THUMB call the 记录 page uses), cached in the same
+            // LruCache under this item's "pc:" key.
+            fetchPcThumb(item.path, key, image)
+            return
+        }
         val file = File(dcimDir(), item.path)
         thumbIo.execute {
             val bmp = decodeThumb(file, item.path)
@@ -1008,6 +1507,39 @@ class LibraryActivity : Activity() {
                 main.post {
                     if (image.tag == key) image.setImageBitmap(bmp)
                 }
+            }
+        }
+    }
+
+    /** Fetch a PC-only item's thumbnail via fs THUMB, at most one
+     *  in-flight fetch per key; the result lands in [thumbCache] under
+     *  the same "pc:" key the binder checks first. Any failure just
+     *  leaves the placeholder — a later bind may retry. */
+    private fun fetchPcThumb(path: String, key: String, image: ImageView) {
+        synchronized(pcThumbInFlight) {
+            if (!pcThumbInFlight.add(key)) return
+        }
+        thumbIo.execute {
+            try {
+                val fs = PcConn.createFsClient(this) ?: return@execute
+                try {
+                    val bytes = fs.thumb(path)
+                    if (bytes != null) {
+                        val bmp = BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
+                        if (bmp != null) {
+                            thumbCache.put(key, bmp)
+                            main.post {
+                                if (image.tag == key) image.setImageBitmap(bmp)
+                            }
+                        }
+                    }
+                } finally {
+                    fs.close()
+                }
+            } catch (t: Throwable) {
+                // Placeholder stays.
+            } finally {
+                synchronized(pcThumbInFlight) { pcThumbInFlight.remove(key) }
             }
         }
     }
@@ -1078,7 +1610,17 @@ class LibraryActivity : Activity() {
                 Ui.rounded(this@LibraryActivity, Ui.SLATE_BG, Ui.R_TILE)
             }
             bindThumbnail(item, image)
-            name.text = item.path.substringAfterLast('/')
+            // 搜索态：命中行第二行给文字片段（无片段时给城市），
+            // 让 OCR 命中肉眼可辨（与桌面图库的命中呈现同口径）。
+            val hit = if (searchMode) searchHitsByPath[item.path] else null
+            val sub = hit?.snippet?.replace('\n', ' ') ?: hit?.city?.let { "📍 $it" }
+            if (sub != null) {
+                name.maxLines = 2
+                name.text = item.path.substringAfterLast('/') + "\n" + sub
+            } else {
+                name.maxLines = 1
+                name.text = item.path.substringAfterLast('/')
+            }
             val pct = downloadPct[item.path]
             badge.text = when {
                 pct != null -> "下载中 $pct%"
@@ -1237,13 +1779,6 @@ class LibraryActivity : Activity() {
         return "%02d:%02d".format(totalSec / 60, totalSec % 60)
     }
 
-    private fun fmtSize(bytes: Long): String = when {
-        bytes < 0 -> "?"
-        bytes < 1024 -> "$bytes B"
-        bytes < 1024 * 1024 -> "%.1f KB".format(bytes / 1024.0)
-        bytes < 1024L * 1024 * 1024 -> "%.1f MB".format(bytes / 1024.0 / 1024)
-        else -> "%.2f GB".format(bytes / 1024.0 / 1024 / 1024)
-    }
 
     companion object {
         private const val REQ_DELETE = 4711

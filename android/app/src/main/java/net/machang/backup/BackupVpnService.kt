@@ -53,6 +53,12 @@ class BackupVpnService : VpnService() {
 
     @Volatile
     private var running = false
+
+    /** Mesh-start generation (walkthrough #22): bumped by every start
+     *  attempt and every stop/revoke, so a startMesh still in flight
+     *  when a stop lands (or another VPN revokes us) can tell it has
+     *  been superseded and must not go on to establish / markUp. */
+    private val startGen = java.util.concurrent.atomic.AtomicInteger(0)
     private var tun: ParcelFileDescriptor? = null
     private var notifText = "EasyTier 组网运行中 (10.200.0.3)"
 
@@ -82,6 +88,7 @@ class BackupVpnService : VpnService() {
                 if (!fullConfig.isNullOrBlank()) {
                     if (!running) {
                         running = true
+                        val gen = startGen.incrementAndGet()
                         val instance = intent.getStringExtra(EXTRA_INSTANCE_NAME)
                             ?: EasyTierBridge.PRODUCT_INSTANCE_NAME
                         val tunIp = intent.getStringExtra(EXTRA_TUN_IP) ?: "10.99.0.3"
@@ -91,7 +98,7 @@ class BackupVpnService : VpnService() {
                         val session = intent.getStringExtra(EXTRA_SESSION) ?: "niubackup"
                         thread(name = "mesh-start") {
                             startMesh(fullConfig, instance, tunIp, tunPrefix,
-                                routeNet, routePrefix, session)
+                                routeNet, routePrefix, session, gen)
                         }
                     }
                     return START_STICKY
@@ -104,10 +111,11 @@ class BackupVpnService : VpnService() {
                 }
                 if (!running) {
                     running = true
+                    val gen = startGen.incrementAndGet()
                     thread(name = "mesh-start") {
                         startMesh(
                             EasyTierBridge.buildConfig(secret), EasyTierBridge.INSTANCE_NAME,
-                            "10.200.0.3", 24, "10.200.0.0", 24, "machang-backup"
+                            "10.200.0.3", 24, "10.200.0.0", 24, "machang-backup", gen
                         )
                     }
                 }
@@ -118,7 +126,7 @@ class BackupVpnService : VpnService() {
 
     private fun startMesh(
         config: String, instanceName: String, tunIp: String, tunPrefix: Int,
-        routeNet: String, routePrefix: Int, session: String
+        routeNet: String, routePrefix: Int, session: String, gen: Int
     ) {
         // NOTE: the boot promotion (dataSync type) already happened on the
         // main thread in onStartCommand. Switching to the systemExempted type
@@ -133,6 +141,16 @@ class BackupVpnService : VpnService() {
             running = false
             MeshState.markFailed("组网核心启动失败")
             demoteAndStop()
+            return
+        }
+        // Generation check (walkthrough #22): a stop/revoke that landed
+        // while the core was starting supersedes this attempt — do not
+        // establish a TUN the user already asked to tear down. (The
+        // stopper may have run before the core finished starting, so
+        // stop the instance we just started ourselves.)
+        if (gen != startGen.get()) {
+            AppLog.log("组网启动已被停止/取代，放弃本次建立")
+            EasyTierBridge.stopInstance()
             return
         }
         AppLog.log("EasyTier 实例已启动，正在建立 TUN…")
@@ -161,6 +179,17 @@ class BackupVpnService : VpnService() {
             demoteAndStop()
             return
         }
+        if (gen != startGen.get()) {
+            // Stopped/revoked while establish() was in flight: drop the
+            // TUN instead of handing it to the core (walkthrough #22).
+            try {
+                pfd.close()
+            } catch (t: Throwable) {
+                // ignore
+            }
+            AppLog.log("组网建立已被停止/取代，放弃本次通道")
+            return
+        }
         tun = pfd
         promoteToForeground()
         val fdErr = EasyTierBridge.setTunFd(instanceName, pfd.fd)
@@ -178,6 +207,9 @@ class BackupVpnService : VpnService() {
     }
 
     private fun stopMesh() {
+        // Invalidate any in-flight startMesh BEFORE tearing down, so it
+        // cannot re-establish behind our back (walkthrough #22).
+        startGen.incrementAndGet()
         running = false
         try {
             tun?.close()

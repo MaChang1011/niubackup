@@ -12,7 +12,13 @@ import java.util.Locale
  */
 object AppLog {
     private const val TAG = "MachangBackup"
-    private val fmt = SimpleDateFormat("HH:mm:ss", Locale.US)
+    // SimpleDateFormat is NOT thread-safe, and emit() is called from the
+    // backup thread, the worker, the service and the UI concurrently —
+    // one formatter per thread (walkthrough #27).
+    private val fmt = object : ThreadLocal<SimpleDateFormat>() {
+        override fun initialValue(): SimpleDateFormat =
+            SimpleDateFormat("HH:mm:ss", Locale.US)
+    }
     private val buffer = StringBuilder()
     private const val MAX_CHARS = 60_000
 
@@ -45,7 +51,7 @@ object AppLog {
     }
 
     private fun emit(logcatText: String, uiText: String) {
-        val line = "[${fmt.format(Date())}] $uiText"
+        val line = "[${fmt.get()!!.format(Date())}] $uiText"
         Log.i(TAG, logcatText)
         synchronized(buffer) {
             buffer.append(line).append('\n')

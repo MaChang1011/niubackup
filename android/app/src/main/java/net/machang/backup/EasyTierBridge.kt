@@ -105,6 +105,18 @@ object EasyTierBridge {
      * actually forwards on.
      */
     fun peerRouteCost(ip: String): Int {
+        // ~2 s TTL cache (walkthrough #29): the UI polls this every 2 s
+        // and the worker every few seconds; an uncached call is a JNI
+        // round trip plus a full JSON parse of the peer table.
+        val now = System.currentTimeMillis()
+        val c = costCache
+        if (c != null && c.first == ip && now - c.second < COST_TTL_MS) return c.third
+        val cost = peerRouteCostUncached(ip)
+        costCache = Triple(ip, System.currentTimeMillis(), cost)
+        return cost
+    }
+
+    private fun peerRouteCostUncached(ip: String): Int {
         val infos = collectInfos()
         if (infos.isBlank()) return -1
         val target = ipv4ToU32(ip)
@@ -145,6 +157,11 @@ object EasyTierBridge {
 
     @Volatile
     private var lastCostLog: Pair<String, Int>? = null
+
+    @Volatile
+    private var costCache: Triple<String, Long, Int>? = null
+
+    private const val COST_TTL_MS = 2_000L
 
     /** The route's cost when its ipv4_addr equals [target], else -1. */
     private fun costIfAddrMatches(route: org.json.JSONObject?, target: Long): Int {

@@ -10,6 +10,7 @@ import android.widget.Button
 import android.widget.EditText
 import android.widget.LinearLayout
 import android.widget.TextView
+import java.io.File
 import kotlin.concurrent.thread
 
 /**
@@ -28,6 +29,8 @@ class AccountActivity : Activity() {
 
     companion object {
         private const val REQ_VPN = 1003
+        private const val REQ_CLEANUP = 4712
+        private const val KEY_LAST_SEEN_CLEANUP = "cleanup_last_seen_count"
         private const val PREFS = "settings"
         private const val KEY_SECRET = "mesh_secret"
         private const val KEY_USER_ID = "v2_user_id"
@@ -54,6 +57,14 @@ class AccountActivity : Activity() {
     private lateinit var deviceIdInput: EditText
     private lateinit var tokenInput: EditText
     private lateinit var portInput: EditText
+    private lateinit var storageTotal: TextView
+    private lateinit var storageBar: Ui.ProgressBarView
+    private lateinit var storageCleanable: TextView
+    private lateinit var storageCleanableBytes: TextView
+    private lateinit var storageHint: TextView
+    private lateinit var cleanupButton: Button
+    private var cleanupScan: CleanupHelper.Eligible? = null
+    private var cleanupPendingFiles: List<File> = emptyList()
 
     private fun prefs() = getSharedPreferences(PREFS, MODE_PRIVATE)
 
@@ -66,7 +77,12 @@ class AccountActivity : Activity() {
         secretInput.setText(p.getString(KEY_SECRET, ""))
         userIdInput.setText(p.getString(KEY_USER_ID, ""))
         deviceIdInput.setText(p.getString(KEY_DEVICE_ID, ""))
-        tokenInput.setText(p.getString(KEY_DEVICE_TOKEN, ""))
+        // Dev device token lives in SecureStore (walkthrough #15); the
+        // prefs read is only the pre-migration legacy location.
+        tokenInput.setText(
+            SecureStore.get(this, SecureStore.KEY_DEV_DEVICE_TOKEN)
+                ?: p.getString(KEY_DEVICE_TOKEN, "")
+        )
         portInput.setText(p.getInt(KEY_PC_PORT, PcConn.DEFAULT_PC_PORT).toString())
         updateAccountStatus()
         // If the cold-start restore (MainActivity) is still running, reflect
@@ -85,6 +101,9 @@ class AccountActivity : Activity() {
         if (::netStateValue.isInitialized) {
             netHandler.post(netPoller)
         }
+        if (::cleanupButton.isInitialized) {
+            refreshStorageCard()
+        }
     }
 
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: android.content.Intent?) {
@@ -96,6 +115,9 @@ class AccountActivity : Activity() {
                 MeshState.markFailed("未授予 VPN 权限")
                 AppLog.log("VPN 权限被拒绝，组网未启动")
             }
+        }
+        if (requestCode == REQ_CLEANUP) {
+            reportCleanupResult(cleanupPendingFiles)
         }
     }
 
@@ -180,12 +202,18 @@ class AccountActivity : Activity() {
         // NOTE: server_url is deliberately NOT written here anymore —
         // the address left the main UI (design v1.4); it changes only
         // through the long-press editor on the read-only 服务地址 row.
+        // The dev device token is a secret: it goes to SecureStore, and
+        // any legacy plaintext copy in prefs is removed (walkthrough #15).
+        SecureStore.put(
+            this, SecureStore.KEY_DEV_DEVICE_TOKEN,
+            tokenInput.text.toString().trim().ifEmpty { null }
+        )
         prefs().edit()
             .putString(KEY_ACCOUNT, accountInput.text.toString().trim())
             .putString(KEY_SECRET, secretInput.text.toString().trim())
             .putString(KEY_USER_ID, userIdInput.text.toString().trim())
             .putString(KEY_DEVICE_ID, deviceIdInput.text.toString().trim())
-            .putString(KEY_DEVICE_TOKEN, tokenInput.text.toString().trim())
+            .remove(KEY_DEVICE_TOKEN)
             .putInt(
                 KEY_PC_PORT,
                 portInput.text.toString().trim().toIntOrNull() ?: PcConn.DEFAULT_PC_PORT
@@ -325,6 +353,11 @@ class AccountActivity : Activity() {
                 // Provisioning: per-user network for the product mesh.
                 val prov = client.provisioning(devToken)
                 SecureStore.put(this, SecureStore.KEY_NETWORK_SECRET, prov.networkSecret)
+                // Pin the account's PC receipt-signing key (walkthrough
+                // #2): from now on receipt verification trusts ONLY this
+                // key. A null (account has no PC yet) clears any old pin.
+                SecureStore.put(this, SecureStore.KEY_PC_PUBKEY, prov.pcPubkey)
+                ReceiptStore.setPinnedPubkey(prov.pcPubkey)
                 prefs().edit()
                     .putString("network_name", prov.networkName)
                     .putString("public_node", prov.publicNode)
@@ -400,6 +433,205 @@ class AccountActivity : Activity() {
         prefs().edit().remove("network_name").remove("public_node").apply()
         AppLog.log("已退出登录（本机设备令牌已清除，如需重新使用请再次登录注册）")
         updateAccountStatus()
+    }
+
+    // -------------------------------------------------- one-tap cleanup
+
+    /** Storage card data: Gate-1 scan off-thread, render on main. */
+    private fun refreshStorageCard() {
+        if (!::cleanupButton.isInitialized) return
+        cleanupButton.isEnabled = false
+        cleanupButton.text = "正在统计…"
+        thread(name = "cleanup-scan") {
+            val scan = try {
+                CleanupHelper.scanLocal(this)
+            } catch (t: Throwable) {
+                null
+            }
+            runOnUiThread {
+                if (isFinishing || !::cleanupButton.isInitialized) return@runOnUiThread
+                if (scan == null) {
+                    cleanupButton.text = "统计失败 · 点此重试"
+                    cleanupButton.isEnabled = true
+                    return@runOnUiThread
+                }
+                renderStorageCard(scan)
+            }
+        }
+    }
+
+    private fun renderStorageCard(scan: CleanupHelper.Eligible) {
+        cleanupScan = scan
+        storageTotal.text = "照片与视频共 ${Ui.humanSize(scan.totalMediaBytes)}"
+        val volume = CleanupHelper.totalStorageBytes()
+        if (volume > 0) {
+            storageBar.setPercent(
+                (scan.totalMediaBytes * 100 / volume).toInt().coerceIn(0, 100)
+            )
+        }
+        storageCleanable.text = "已备份且可清理 ${scan.count} 项"
+        storageCleanableBytes.text = Ui.humanSize(scan.totalBytes)
+        // Weak hint: only growth since the last render is news, and the
+        // very first count (pref absent -> 0) never prompts. Rendering
+        // counts as viewing, so the stored count updates right here and
+        // the same growth is announced once.
+        val last = prefs().getLong(KEY_LAST_SEEN_CLEANUP, 0L)
+        if (last > 0 && scan.count > last) {
+            storageHint.text = "自上次查看新增可清理 ${scan.count - last} 项。" +
+                "想逐个挑着删，去文件库长按多选 →「释放空间」。"
+            storageHint.visibility = View.VISIBLE
+        } else {
+            storageHint.visibility = View.GONE
+        }
+        prefs().edit().putLong(KEY_LAST_SEEN_CLEANUP, scan.count.toLong()).apply()
+        if (scan.count <= 0) {
+            cleanupButton.isEnabled = false
+            cleanupButton.text = "暂无可清理文件"
+        } else {
+            cleanupButton.isEnabled = true
+            cleanupButton.text = "一键清理已备份 · 释放 ${Ui.humanSize(scan.totalBytes)}"
+        }
+    }
+
+    private fun onCleanupClicked() {
+        val scan = cleanupScan
+        if (scan == null) {
+            // The last scan failed; the button is the retry.
+            refreshStorageCard()
+            return
+        }
+        if (scan.count <= 0) return
+        cleanupButton.isEnabled = false
+        cleanupButton.text = "正在核对电脑记录…"
+        thread(name = "cleanup-precheck") {
+            val pre = CleanupHelper.precheck(this, CleanupHelper.Scope.ALL)
+            runOnUiThread {
+                if (isFinishing) return@runOnUiThread
+                renderStorageCard(scan)
+                if (pre.files.isEmpty()) {
+                    android.widget.Toast.makeText(
+                        this, "没有通过校验的可删除文件",
+                        android.widget.Toast.LENGTH_LONG
+                    ).show()
+                    return@runOnUiThread
+                }
+                showCleanupConfirm(pre)
+            }
+        }
+    }
+
+    /**
+     * The confirm step (mockup §06 second screen). Gate 2 already ran
+     * on the ALL superset inside precheck; the scope chips only
+     * re-filter that final list (see CleanupHelper.filterScope for the
+     * invariant), so switching scope never re-queries the PC.
+     */
+    private fun showCleanupConfirm(pre: CleanupHelper.Precheck) {
+        var scope = CleanupHelper.Scope.ALL
+        var current: List<CleanupHelper.Candidate> = pre.files
+        val statsLine = TextView(this).apply {
+            textSize = 13f
+            setTextColor(Ui.INK)
+            setLineSpacing(0f, 1.5f)
+        }
+        val chipsRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        val body = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(
+                Ui.dp(this@AccountActivity, 20), Ui.dp(this@AccountActivity, 4),
+                Ui.dp(this@AccountActivity, 20), 0
+            )
+        }
+        body.addView(statsLine)
+        body.addView(chipsRow, Ui.spaced(Ui.matchWrap(), 12, this@AccountActivity))
+        val note = StringBuilder()
+        note.append("删的只是手机上的原件，电脑上的副本完好，之后在文件库里显示为「仅 PC 有」，可随时取回。")
+        note.append("接下来系统会再弹一次批量删除确认（部分机型会先进回收站，以系统为准）。")
+        if (!pre.checkedLive) {
+            note.append("\n\n注意：本次未连接电脑做实时核对，依据的是手机保存的备份回执。")
+        }
+        if (pre.excluded > 0) {
+            note.append("\n\n另有 ${pre.excluded} 个文件未通过校验，已自动排除。")
+        }
+        body.addView(
+            Ui.subText(this, note.toString()),
+            Ui.spaced(Ui.matchWrap(), 12, this@AccountActivity)
+        )
+        val dialog = android.app.AlertDialog.Builder(this)
+            .setTitle("一键清理已备份")
+            .setView(body)
+            .setNegativeButton("取消", null)
+            .setPositiveButton("清理并释放 ${Ui.humanSize(pre.totalBytes)}") { _, _ ->
+                executeCleanup(current)
+            }
+            .create()
+        fun renderScope() {
+            current = CleanupHelper.filterScope(pre.files, scope)
+            val bytes = current.sumOf { it.size }
+            val photos = current.count { MediaStoreHelper.isImageName(it.file.name) }
+            val videos = current.count { MediaStoreHelper.isVideoName(it.file.name) }
+            statsLine.text = "将清理本地原件 ${current.size} 个文件" +
+                "\n预计释放 ${Ui.humanSize(bytes)}" +
+                "\n其中 照片 $photos · 视频 $videos"
+            chipsRow.removeAllViews()
+            for ((s, label) in listOf(
+                CleanupHelper.Scope.ALL to "全部",
+                CleanupHelper.Scope.IMAGE to "仅照片",
+                CleanupHelper.Scope.VIDEO to "仅视频"
+            )) {
+                val chip = Ui.filterChip(this@AccountActivity, label, s == scope)
+                chip.setOnClickListener {
+                    scope = s
+                    renderScope()
+                }
+                chipsRow.addView(
+                    chip,
+                    LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.WRAP_CONTENT,
+                        ViewGroup.LayoutParams.WRAP_CONTENT
+                    ).apply { rightMargin = Ui.dp(this@AccountActivity, 6) }
+                )
+            }
+            val pos = dialog.getButton(android.app.AlertDialog.BUTTON_POSITIVE)
+            pos?.text = "清理并释放 ${Ui.humanSize(bytes)}"
+            pos?.isEnabled = current.isNotEmpty()
+        }
+        dialog.setOnShowListener { renderScope() }
+        dialog.show()
+    }
+
+    private fun executeCleanup(list: List<CleanupHelper.Candidate>) {
+        val files = list.map { it.file }
+        cleanupPendingFiles = files
+        val pending = MediaStoreHelper.createDeleteRequest(this, files)
+        if (pending != null) {
+            try {
+                startIntentSenderForResult(
+                    pending.intentSender, REQ_CLEANUP, null, 0, 0, 0
+                )
+            } catch (t: Throwable) {
+                android.widget.Toast.makeText(
+                    this, "调起系统确认失败: ${t.message}",
+                    android.widget.Toast.LENGTH_LONG
+                ).show()
+            }
+        } else {
+            // Pre-API-30 inline path (or nothing found): verify by existence.
+            reportCleanupResult(files)
+        }
+    }
+
+    private fun reportCleanupResult(files: List<File>) {
+        val gone = files.count { !it.exists() }
+        val msg = StringBuilder("已删除 $gone 个文件，空间已释放；它们仍在电脑上（仅PC有）")
+        if (gone < files.size) {
+            msg.append("；${files.size - gone} 个未能删除，仍保留在本机")
+        }
+        android.widget.Toast.makeText(
+            this, msg.toString(), android.widget.Toast.LENGTH_LONG
+        ).show()
+        cleanupPendingFiles = emptyList()
+        refreshStorageCard()
     }
 
     // ------------------------------------------------------------------ UI
@@ -505,6 +737,70 @@ class AccountActivity : Activity() {
                 ).apply { leftMargin = Ui.dp(this@AccountActivity, 8) }
             )
             addView(pills)
+        })
+
+        // ---- storage card （本机存储 + 一键清理已备份, §6.4 一键化,
+        // mockup §06): directly under the profile card. The scan runs
+        // off-thread from onResume; until the first result lands the
+        // button stays disabled on 「正在统计…」.
+        col.addView(Ui.cardBlock(this) {
+            val head = LinearLayout(this@AccountActivity).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+            }
+            val title = Ui.sectionTitle(this@AccountActivity, "本机存储")
+            title.setPadding(0, 0, 0, 0)
+            head.addView(
+                title,
+                LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+            )
+            storageTotal = TextView(this@AccountActivity).apply {
+                textSize = 11f
+                setTextColor(Ui.SLATE)
+            }
+            head.addView(storageTotal)
+            addView(head)
+            storageBar = Ui.progressBar(this@AccountActivity, Ui.BRAND_500)
+            addView(storageBar)
+            val cleanRow = LinearLayout(this@AccountActivity).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+            }
+            storageCleanable = TextView(this@AccountActivity).apply {
+                text = "已备份且可清理 — 项"
+                textSize = 12.5f
+                setTextColor(Ui.INK_2)
+            }
+            cleanRow.addView(
+                storageCleanable,
+                LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+            )
+            storageCleanableBytes = TextView(this@AccountActivity).apply {
+                textSize = 13f
+                typeface = Ui.font(800)
+                setTextColor(Ui.BRAND_700)
+            }
+            cleanRow.addView(storageCleanableBytes)
+            addView(cleanRow, Ui.spaced(Ui.matchWrap(), 10, this@AccountActivity))
+            storageHint = TextView(this@AccountActivity).apply {
+                textSize = 11.5f
+                setTextColor(Ui.INK_2)
+                visibility = View.GONE
+            }
+            addView(storageHint, Ui.spaced(Ui.matchWrap(), 8, this@AccountActivity))
+            cleanupButton = Ui.accentButton(this@AccountActivity, "正在统计…").apply {
+                isEnabled = false
+                setOnClickListener { onCleanupClicked() }
+            }
+            addView(cleanupButton, Ui.spaced(Ui.matchWrap(), 10, this@AccountActivity))
+            addView(
+                Ui.subText(
+                    this@AccountActivity,
+                    "只清同时满足「有电脑签名回执、完整性校验通过」的原件；" +
+                        "电脑上的副本不受影响，删后在文件库里是「仅 PC 有」，随时能取回。"
+                ).apply { textSize = 11f },
+                Ui.spaced(Ui.matchWrap(), 8, this@AccountActivity)
+            )
         })
 
         // ---- account form card (v1.4: the server-address field left

@@ -38,10 +38,21 @@ object PcConn {
         if (token != null && user != null && device != null) {
             return Identity(user, device, token)
         }
-        // Dev mode (M4a standalone): the manual settings fields.
+        // Dev mode (M4a standalone): the manual settings fields. The
+        // device token itself lives in SecureStore (walkthrough #15);
+        // a plaintext copy left in settings prefs by older builds is
+        // migrated on first read and then deleted from prefs.
         val p = prefs(ctx)
-        val devToken = p.getString("v2_device_token", "") ?: ""
-        if (devToken.isBlank()) return null
+        var devToken = SecureStore.get(ctx, SecureStore.KEY_DEV_DEVICE_TOKEN)
+        if (devToken == null) {
+            val legacy = p.getString("v2_device_token", "") ?: ""
+            if (legacy.isNotBlank()) {
+                SecureStore.put(ctx, SecureStore.KEY_DEV_DEVICE_TOKEN, legacy)
+                p.edit().remove("v2_device_token").apply()
+                devToken = legacy
+            }
+        }
+        if (devToken.isNullOrBlank()) return null
         return Identity(
             p.getString("v2_user_id", "1") ?: "1",
             p.getString("v2_device_id", "phone") ?: "phone",

@@ -85,9 +85,14 @@ public class BackupClient {
         void log(String msg);
     }
 
-    /** Overall transfer progress (M4c file-library 「备份中 x%」 badge). */
+    /** Single-file transfer progress (file-library 「备份中 x%」 badge).
+     *  onProgress reports the in-flight file only: bytes of that file
+     *  already accounted (starting at its resume offset) over that
+     *  file's full size. It is never a batch or session cumulative
+     *  total, so the UI percentage cannot step back when a new batch
+     *  is decided. */
     public interface ProgressListener {
-        void onProgress(long sentBytes, long totalBytes, String currentPath);
+        void onProgress(long fileSentBytes, long fileTotalBytes, String currentPath);
     }
 
     /**
@@ -386,7 +391,11 @@ public class BackupClient {
         List<Entry> entries = null;
         if (!batchCapable) {
             hs = new HashSession(rootDir, files.size());
-            entries = hs.hashAll(rootDir, files);
+            try {
+                entries = hs.hashAll(rootDir, files);
+            } finally {
+                hs.persistCacheQuietly();
+            }
             hs.finish();
             lastSkippedCount = hs.skippedCount;
             logScanSummary(rootDir, entries.size());
@@ -675,6 +684,8 @@ public class BackupClient {
         // can still report the counts of what completed before it.
         int skipped = 0;
         int okCount = 0;
+        // Session cumulative bytes, for lastBytesSent summaries only.
+        // Progress callbacks use a per-file counter instead.
         long[] sentBytes = {0};
         boolean stopped = false;
         try {
@@ -694,11 +705,6 @@ public class BackupClient {
 
             Map<String, Entry> byPath = new HashMap<>();
             for (Entry e : entries) byPath.put(e.path, e);
-            long totalBytes = 0;
-            for (Map.Entry<String, Long> w : wanted.entrySet()) {
-                Entry e = byPath.get(w.getKey());
-                if (e != null) totalBytes += e.size - w.getValue();
-            }
             for (Map.Entry<String, Long> w : wanted.entrySet()) {
                 // Pause checkpoint: between files — the session then
                 // finishes through the normal BYE epilogue below.
@@ -713,8 +719,10 @@ public class BackupClient {
                         + "\",\"bytes\":" + bytes + "}");
                 try (InputStream fis = new FileInputStream(new File(rootDir, e.path))) {
                     skipFully(fis, offset);
-                    copyN(fis, out, bytes, progress, sentBytes, totalBytes, e.path);
+                    long[] fileSent = {offset};
+                    copyN(fis, out, bytes, progress, fileSent, e.size, e.path);
                 }
+                sentBytes[0] += bytes;
                 out.flush();
                 String res = readVerdict(in);
                 if (res != null && res.startsWith("DONE")) {
@@ -805,10 +813,10 @@ public class BackupClient {
      * signed receipt as well. A wanted file that
      * cannot be opened when its turn comes is reported as FILE-ERROR
      * instead of the FILE header (it may have vanished between scan and
-     * send); it counts failed and the session continues. The progress
-     * total is the bytes decided SO FAR, so it grows as later batches
-     * are decided — the UI percentage can step back when a new batch
-     * lands; that is expected, not a regression. With streamHash the
+     * send); it counts failed and the session continues. Progress is
+     * single-file only: each file reports its own bytes over its own
+     * size, so the UI percentage never steps back when a new batch
+     * lands. With streamHash the
      * per-batch step is metadata-only and each file is hashed while it
      * streams (see the class doc).
      */
@@ -819,6 +827,8 @@ public class BackupClient {
         // Hoisted above the try so a mid-file pause abort (caught below)
         // can still report the counts of what completed before it.
         int okCount = 0, receiverSkipped = 0, offered = 0;
+        // Session cumulative bytes, for lastBytesSent summaries only.
+        // Progress callbacks use a per-file counter instead.
         long[] sentBytes = {0};
         boolean stopped = false;
         MetaSession ms = null;
@@ -834,7 +844,6 @@ public class BackupClient {
             }
             String pendingMismatch = null; // stream-hash verdict owed for the previous file
             int idx = 0, batchNo = 0;
-            long decidedTotal = 0;
             while (idx < files.size()) {
                 // Pause checkpoint: between batches — finish via BYE.
                 if (stopRequested) {
@@ -880,10 +889,6 @@ public class BackupClient {
                 }
                 Map<String, Entry> byPath = new HashMap<>();
                 for (Entry e : batch) byPath.put(e.path, e);
-                for (Map.Entry<String, Long> w : wanted.entrySet()) {
-                    Entry e = byPath.get(w.getKey());
-                    if (e != null) decidedTotal += e.size - w.getValue();
-                }
                 logger.log("批次 " + batchNo + "：本批 " + batch.size() + " 个文件，接收端需要 "
                         + wanted.size() + " 个，跳过 " + skippedHere + " 个");
                 for (Map.Entry<String, Long> w : wanted.entrySet()) {
@@ -927,16 +932,18 @@ public class BackupClient {
                     Wire.writeLine(out, "FILE {\"path\":\"" + MiniJson.esc(e.path)
                             + "\",\"bytes\":" + bytes + "}");
                     String clientSha = null;
+                    long[] fileSent = {offset};
                     try (InputStream f = fis) {
                         if (streamHash) {
                             MessageDigest md = Hash.digest();
                             if (offset > 0) hashPrefix(f, md, offset);
-                            copyNHash(f, out, bytes, md, progress, sentBytes, decidedTotal, e.path);
+                            copyNHash(f, out, bytes, md, progress, fileSent, e.size, e.path);
                             clientSha = Hash.hex(md.digest());
                         } else {
-                            copyN(f, out, bytes, progress, sentBytes, decidedTotal, e.path);
+                            copyN(f, out, bytes, progress, fileSent, e.size, e.path);
                         }
                     }
+                    sentBytes[0] += bytes;
                     out.flush();
                     String res = readVerdict(in);
                     if (res != null && res.startsWith("DONE")) {
@@ -1012,6 +1019,7 @@ public class BackupClient {
             logger.log("已暂停：当前文件传输中断，接收端保留已收部分，下次从断点续传");
             return failures;
         } catch (IOException e) {
+            if (hs != null) hs.persistCacheQuietly();
             sinkFlush();
             logger.log("连接/传输失败: " + e.getMessage());
             return Math.max(failures, 1);
@@ -1028,8 +1036,10 @@ public class BackupClient {
 
     /**
      * The v2 RECEIPT carries a signed completion receipt: {receipt, signature,
-     * pubkey}. Verify the ECDSA P-256 signature against the included public
-     * key, persist the whole signed block to the app files dir
+     * pubkey}. Verify the ECDSA P-256 signature — against the PINNED PC key
+     * when provisioning supplied one (the embedded key is then ignored;
+     * see ReceiptStore.verifyReceipt), otherwise against the included
+     * public key — persist the whole signed block to the app files dir
      * (last-receipt.json) as the phone-side proof of backup, and log the
      * verification result.
      */
@@ -1043,7 +1053,7 @@ public class BackupClient {
                     + " pubkey=" + (pub != null ? "有" : "无") + ")");
             return;
         }
-        boolean valid = verifyEcdsa(doc, sig, pub);
+        boolean valid = ReceiptStore.verifyReceipt(doc, sig, pub);
         logger.log("回执签名验证: " + (valid ? "通过 ✔" : "失败 ✘"));
         if (cacheDir != null) {
             File f = new File(cacheDir, "last-receipt.json");
@@ -1096,7 +1106,13 @@ public class BackupClient {
     private List<File> enumerateFiles(File root) {
         List<File> files = new ArrayList<>();
         collectFiles(root, files);
-        Collections.sort(files, (a, b) -> relPath(root, a).compareTo(relPath(root, b)));
+        // Compute each relative path ONCE and sort by the precomputed
+        // strings: relPath() runs URI relativize, and calling it inside
+        // the comparator cost O(n log n) URI parses over a
+        // multi-thousand-file library (walkthrough #11).
+        Map<File, String> rel = new HashMap<>();
+        for (File f : files) rel.put(f, relPath(root, f));
+        Collections.sort(files, (a, b) -> rel.get(a).compareTo(rel.get(b)));
         return files;
     }
 
@@ -1205,12 +1221,28 @@ public class BackupClient {
             }
             logger.log("哈希缓存: 命中 " + cache.hitCount() + "，新算 " + cache.hashedCount());
         }
+
+        /** Force the cache to disk without the finish() stats line —
+         *  for session exit paths that end by exception, so an
+         *  interrupted scan never loses the hashes computed so far. */
+        void persistCacheQuietly() {
+            try {
+                cache.persistIfDirty();
+            } catch (IOException ignore) {
+                // Bookkeeping only, like finish().
+            }
+        }
     }
 
     public List<Entry> scan(File root) throws IOException {
         List<File> files = enumerateFiles(root);
         HashSession hs = new HashSession(root, files.size());
-        List<Entry> list = hs.hashAll(root, files);
+        List<Entry> list;
+        try {
+            list = hs.hashAll(root, files);
+        } finally {
+            hs.persistCacheQuietly();
+        }
         hs.finish();
         lastSkippedCount = hs.skippedCount;
         if (hs.skippedCount > 0) {
@@ -1262,12 +1294,13 @@ public class BackupClient {
         }
     }
 
-    /** copyN variant reporting cumulative progress (M4c badges). Instance
+    /** copyN variant reporting single-file progress. Instance
      *  method (not static) so each chunk can drainReceipts(): receipts the
      *  receiver releases mid-transfer are stored without waiting for the
-     *  verdict read at the end of the file. */
+     *  verdict read at the end of the file. fileSentBytes starts at the
+     *  file's resume offset and fileTotalBytes is the file's full size. */
     void copyN(InputStream in, OutputStream out, long n, ProgressListener progress,
-               long[] sentBytes, long totalBytes, String currentPath) throws IOException {
+               long[] fileSentBytes, long fileTotalBytes, String currentPath) throws IOException {
         byte[] buf = new byte[64 * 1024];
         long left = n;
         while (left > 0) {
@@ -1277,9 +1310,9 @@ public class BackupClient {
             if (r == -1) throw new EOFException("source file shrank during send");
             out.write(buf, 0, r);
             left -= r;
-            sentBytes[0] += r;
+            fileSentBytes[0] += r;
             if (progress != null) {
-                progress.onProgress(sentBytes[0], totalBytes, currentPath);
+                progress.onProgress(fileSentBytes[0], fileTotalBytes, currentPath);
             }
             drainReceipts();
         }
@@ -1302,7 +1335,7 @@ public class BackupClient {
     /** Stream-hash: copyN-with-progress that also feeds every sent byte
      *  into md. Instance method for drainReceipts(), like copyN above. */
     void copyNHash(InputStream in, OutputStream out, long n, MessageDigest md,
-                   ProgressListener progress, long[] sentBytes, long totalBytes,
+                   ProgressListener progress, long[] fileSentBytes, long fileTotalBytes,
                    String currentPath) throws IOException {
         byte[] buf = new byte[64 * 1024];
         long left = n;
@@ -1314,9 +1347,9 @@ public class BackupClient {
             md.update(buf, 0, r);
             out.write(buf, 0, r);
             left -= r;
-            sentBytes[0] += r;
+            fileSentBytes[0] += r;
             if (progress != null) {
-                progress.onProgress(sentBytes[0], totalBytes, currentPath);
+                progress.onProgress(fileSentBytes[0], fileTotalBytes, currentPath);
             }
             drainReceipts();
         }
@@ -1332,14 +1365,14 @@ public class BackupClient {
  * One line per file: relpath TAB size TAB mtimeMillis TAB sha256hex, stored
  * as ".machang-hashcache" in the app's files dir. An entry is reused only
  * when BOTH size and mtime still match, so any edit forces a re-hash. New
- * hashes are flushed incrementally — every 100 files and at scan end — via
+ * hashes are flushed incrementally — every 2000 files and at scan end — via
  * a temp file + rename, so an interrupted first hash over the 300 GB DCIM
  * library resumes where it stopped instead of starting over.
  */
 final class HashCache {
     static final String FILE_NAME = ".machang-hashcache";
     private static final String TMP_NAME = FILE_NAME + ".tmp";
-    private static final int FLUSH_EVERY = 100;
+    private static final int FLUSH_EVERY = 2000;
 
     private final File file;
     private final Map<String, String[]> entries = new LinkedHashMap<>(); // path -> {size, mtime, sha}

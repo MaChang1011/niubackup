@@ -51,6 +51,9 @@ import kotlin.math.abs
  *   EXISTING §6.4 gate — verified receipt + live integrity cross-check +
  *   the same confirmation wording + MediaStore consent delete), 记录
  *   (jumps to the records tab).
+ * - 照片智能一期：已备份照片（本地原件 / 仅 PC 有）在标题区下方挂
+ *   一条拍摄信息（fs INTEL 命令取 PC 分析结果）；无能力位、无结果
+ *   时不挂、不占位，见 [refreshIntelStrip]。
  */
 class PhotoPreviewActivity : Activity() {
 
@@ -87,8 +90,11 @@ class PhotoPreviewActivity : Activity() {
     private lateinit var imageView: ZoomImageView
     private lateinit var loadingView: TextView
     private lateinit var topBar: LinearLayout
+    private lateinit var titleCol: LinearLayout
     private lateinit var titleView: TextView
     private lateinit var subView: TextView
+    /** 照片智能信息条：拿到 INTEL 结果才创建并挂上，无结果时为 null。 */
+    private var intelStrip: TextView? = null
     private lateinit var badgeSlot: LinearLayout
     private lateinit var actionsBar: LinearLayout
     private lateinit var pagerRow: LinearLayout
@@ -128,6 +134,7 @@ class PhotoPreviewActivity : Activity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         paths = intent.getStringArrayListExtra(EXTRA_PATHS) ?: emptyList()
+        ReceiptStore.refreshPinnedPubkey(this)
         if (paths.isEmpty()) {
             finish()
             return
@@ -198,7 +205,7 @@ class PhotoPreviewActivity : Activity() {
             )
         }
         topBar.addView(circleGlyph("‹") { finish() })
-        val titleCol = LinearLayout(this).apply {
+        titleCol = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(Ui.dp(this@PhotoPreviewActivity, 10), 0, 0, 0)
         }
@@ -385,7 +392,7 @@ class PhotoPreviewActivity : Activity() {
             ""
         }
         subView.text = listOf(
-            dateText, fmtSize(sizes[index]), "${index + 1} / ${paths.size}"
+            dateText, Ui.humanSize(sizes[index]), "${index + 1} / ${paths.size}"
         ).filter { it.isNotEmpty() }.joinToString(" · ")
         badgeSlot.removeAllViews()
         val (label, kind) = when (statuses[index]) {
@@ -398,6 +405,70 @@ class PhotoPreviewActivity : Activity() {
         badgeSlot.addView(Ui.badge(this, label, kind))
         rebuildDots()
         loadImage(path)
+        refreshIntelStrip(path)
+    }
+
+    // -------------------------------------------------- 照片智能一期
+
+    /**
+     * 预览页拍摄信息条（原型 §05 第五屏）：当前照片已备份（本地原件
+     * 与仅 PC 有都算）时，后台经一条 fs 连接取 PC 的分析结果
+     * （INTEL 命令），拿到数据才把信息条挂到标题/副标题下方——
+     * 不先占位再填充，避免闪烁。老接收端无 intel 能力位、照片
+     * 还没分析到、PC 连不上，都静默不挂、不报错。
+     */
+    private fun refreshIntelStrip(path: String) {
+        intelStrip?.let { titleCol.removeView(it) }
+        intelStrip = null
+        val st = statuses.getOrElse(index) { ST_NOT_BACKED }
+        if (st != ST_BACKED && st != ST_PC_ONLY) return
+        val gen = loadGen
+        thread(name = "preview-intel") {
+            val fs = PcConn.createFsClient(this) ?: return@thread
+            try {
+                fs.connect()
+                if (!fs.hasIntel()) return@thread
+                val meta = fs.intelMeta(path) ?: return@thread
+                val parts = mutableListOf<String>()
+                meta.takenAt?.let {
+                    parts += "📷 " + SimpleDateFormat(
+                        "yyyy-MM-dd HH:mm", Locale.US
+                    ).format(Date(it))
+                }
+                when {
+                    !meta.city.isNullOrEmpty() -> parts += "📍 ${meta.city}"
+                    meta.lat != null && meta.lon != null -> parts += "📍 " +
+                        String.format(Locale.US, "%.1f, %.1f", meta.lat, meta.lon)
+                }
+                if (!meta.camera.isNullOrEmpty()) parts += meta.camera
+                if (parts.isEmpty()) return@thread
+                val text = parts.joinToString(" · ")
+                main.post {
+                    if (gen != loadGen) return@post
+                    intelStrip?.let { titleCol.removeView(it) }
+                    val strip = TextView(this).apply {
+                        textSize = 11f
+                        setTextColor(Ui.VIEW_SUB)
+                        setSingleLine(true)
+                        ellipsize = android.text.TextUtils.TruncateAt.END
+                        setPadding(
+                            0, Ui.dp(this@PhotoPreviewActivity, 2), 0, 0
+                        )
+                        this.text = text
+                    }
+                    titleCol.addView(strip)
+                    intelStrip = strip
+                }
+            } catch (t: Throwable) {
+                // 信息条是增益项：任何失败都当作没有，不打扰看图。
+            } finally {
+                try {
+                    fs.close()
+                } catch (t: Throwable) {
+                    // 关连接失败无所谓，会话随进程回收。
+                }
+            }
+        }
     }
 
     private fun rebuildDots() {
@@ -537,7 +608,7 @@ class PhotoPreviewActivity : Activity() {
                     fs.connect()
                     fs.list().firstOrNull { it.path == path }?.size ?: -1
                 }
-                val tmp = fs.download(path, size, File(cacheDir, "preview-dl"), null)
+                val tmp = fs.download(path, size, shas.getOrNull(index)?.ifEmpty { null }, File(cacheDir, "preview-dl"), null)
                 fs.close()
                 tmp.copyTo(cached, overwrite = true)
                 val bmp = decodeSampled(cached, target)
@@ -616,7 +687,7 @@ class PhotoPreviewActivity : Activity() {
                 } else {
                     val fs = PcConn.createFsClient(this)
                         ?: throw IllegalStateException("无设备身份")
-                    val tmp = fs.download(path, sizes[index], File(cacheDir, "restore-tmp"), null)
+                    val tmp = fs.download(path, sizes[index], shas.getOrNull(index)?.ifEmpty { null }, File(cacheDir, "restore-tmp"), null)
                     fs.close()
                     tmp
                 }
@@ -695,7 +766,7 @@ class PhotoPreviewActivity : Activity() {
 
     private fun confirmFreeUpSpace(file: File, totalBytes: Long, checkedLive: Boolean) {
         val sb = StringBuilder()
-        sb.append("将删除本机上的 1 个文件（共 ${fmtSize(totalBytes)}），")
+        sb.append("将删除本机上的 1 个文件（共 ${Ui.humanSize(totalBytes)}），")
         sb.append("它已完整备份到你的电脑（${PcConn.pcHost(this)} 的备份目录）。")
         sb.append("删除后可随时从电脑下载回手机。")
         if (!checkedLive) {
@@ -744,13 +815,6 @@ class PhotoPreviewActivity : Activity() {
         }
     }
 
-    private fun fmtSize(bytes: Long): String = when {
-        bytes < 0 -> "?"
-        bytes < 1024 -> "$bytes B"
-        bytes < 1024 * 1024 -> "%.1f KB".format(bytes / 1024.0)
-        bytes < 1024L * 1024 * 1024 -> "%.1f MB".format(bytes / 1024.0 / 1024)
-        else -> "%.2f GB".format(bytes / 1024.0 / 1024 / 1024)
-    }
 }
 
 /**

@@ -159,9 +159,9 @@ class PlayerActivity : Activity() {
         })
         body.addView(TextView(this).apply {
             text = if (localFile != null) {
-                "${fmtSize(size)} · 手机里的原文件 · 本地播放"
+                "${Ui.humanSize(size)} · 手机里的原文件 · 本地播放"
             } else {
-                "${fmtSize(size)} · 电脑上的备份副本 · 经组网直连播放"
+                "${Ui.humanSize(size)} · 电脑上的备份副本 · 经组网直连播放"
             }
             textSize = 11.5f
             setTextColor(Ui.VIEW_SUB)
@@ -383,9 +383,9 @@ class PlayerActivity : Activity() {
                     .setTitle(fileName)
                     .setMessage(
                         if (localFile != null) {
-                            "路径: $path\n大小: ${fmtSize(size)}\n来源: 这台手机（${localFile.absolutePath}）\n方式: 本地播放"
+                            "路径: $path\n大小: ${Ui.humanSize(size)}\n来源: 这台手机（${localFile.absolutePath}）\n方式: 本地播放"
                         } else {
-                            "路径: $path\n大小: ${fmtSize(size)}\n来源: 你的电脑（${PcConn.pcHost(this@PlayerActivity)}）\n方式: 直连流式播放（fs READ 分段读取）"
+                            "路径: $path\n大小: ${Ui.humanSize(size)}\n来源: 你的电脑（${PcConn.pcHost(this@PlayerActivity)}）\n方式: 直连流式播放（fs READ 分段读取）"
                         }
                     )
                     .setPositiveButton("好", null)
@@ -457,7 +457,7 @@ class PlayerActivity : Activity() {
         thread(name = "player-download") {
             try {
                 val fs = PcConn.createFsClient(this) ?: throw IllegalStateException("无设备身份")
-                val tmp = fs.download(path, size, File(cacheDir, "restore-tmp"), null)
+                val tmp = fs.download(path, size, null, File(cacheDir, "restore-tmp"), null)
                 fs.close()
                 val uri = MediaStoreHelper.publishToRestoreFolder(
                     this, tmp, path.substringAfterLast('/')
@@ -504,13 +504,6 @@ class PlayerActivity : Activity() {
         return "%02d:%02d".format(totalSec / 60, totalSec % 60)
     }
 
-    private fun fmtSize(bytes: Long): String = when {
-        bytes < 0 -> "未知大小"
-        bytes < 1024 -> "$bytes B"
-        bytes < 1024 * 1024 -> "%.1f KB".format(bytes / 1024.0)
-        bytes < 1024L * 1024 * 1024 -> "%.1f MB".format(bytes / 1024.0 / 1024)
-        else -> "%.2f GB".format(bytes / 1024.0 / 1024 / 1024)
-    }
 
     companion object {
         const val EXTRA_PATH = "fs_path"

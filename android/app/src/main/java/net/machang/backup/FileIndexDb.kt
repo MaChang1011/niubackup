@@ -233,7 +233,36 @@ class FileIndexDb private constructor(context: Context) :
     fun markBacked(path: String, size: Long, mtime: Long, sha256: String?) {
         try {
             val db = writableDatabase
-            val now = System.currentTimeMillis()
+            markBackedRow(db, path, size, mtime, sha256, System.currentTimeMillis())
+        } catch (t: Throwable) {
+            // Best effort.
+        }
+    }
+
+    /** Batch form of [markBacked]: every row in ONE transaction. */
+    fun markBackedBatch(events: List<Meta>) {
+        if (events.isEmpty()) return
+        try {
+            val db = writableDatabase
+            db.beginTransaction()
+            try {
+                val now = System.currentTimeMillis()
+                for (e in events) {
+                    markBackedRow(db, e.path, e.size, e.mtime, e.sha256, now)
+                }
+                db.setTransactionSuccessful()
+            } finally {
+                db.endTransaction()
+            }
+        } catch (t: Throwable) {
+            // Best effort.
+        }
+    }
+
+    private fun markBackedRow(
+        db: SQLiteDatabase, path: String, size: Long, mtime: Long,
+        sha256: String?, now: Long
+    ) {
             val existing = queryRow(db, path)
             when {
                 existing == null -> db.insert("file_index", null, ContentValues().apply {
@@ -262,9 +291,6 @@ class FileIndexDb private constructor(context: Context) :
                     put("updated_at", now)
                 }, "path=?", arrayOf(path))
             }
-        } catch (t: Throwable) {
-            // Best effort.
-        }
     }
 
     /**
@@ -424,15 +450,18 @@ class FileIndexDb private constructor(context: Context) :
 /**
  * BackupClient.IndexSink backed by [FileIndexDb]. Metadata events (one
  * per scanned file, thousands per session) are buffered and flushed in
- * a single transaction every 200 entries or on demand; backed/receipt
- * events (rare) write through immediately after flushing the buffer, so
- * ordering is preserved. Every entry point swallows failures — the
- * index must never disturb a backup session.
+ * a single transaction every 200 entries or on demand; backed events
+ * are buffered the same way and flushed after the metadata (their own
+ * batch transaction, so ordering is preserved); receipt events (rare)
+ * still write through immediately after flushing both buffers. Every
+ * entry point swallows failures — the index must never disturb a
+ * backup session.
  */
 class FileIndexSink(private val db: FileIndexDb) : BackupClient.IndexSink {
 
     private val lock = Any()
     private val metaBuf = ArrayList<FileIndexDb.Meta>(256)
+    private val backedBuf = ArrayList<FileIndexDb.Meta>(256)
 
     override fun onMeta(path: String, size: Long, mtime: Long, sha256: String?) {
         try {
@@ -448,8 +477,8 @@ class FileIndexSink(private val db: FileIndexDb) : BackupClient.IndexSink {
     override fun onBacked(path: String, size: Long, mtime: Long, sha256: String?) {
         try {
             synchronized(lock) {
-                flushLocked()
-                db.markBacked(path, size, mtime, sha256)
+                backedBuf += FileIndexDb.Meta(path, size, mtime, sha256)
+                if (backedBuf.size >= 200) flushLocked()
             }
         } catch (t: Throwable) {
             // Never disturb the session.
@@ -476,9 +505,17 @@ class FileIndexSink(private val db: FileIndexDb) : BackupClient.IndexSink {
     }
 
     private fun flushLocked() {
-        if (metaBuf.isEmpty()) return
-        val batch = ArrayList(metaBuf)
-        metaBuf.clear()
-        db.upsertMetaBatch(batch)
+        // Order matters: metadata first, then the backed confirmations
+        // that may refer to those same rows.
+        if (metaBuf.isNotEmpty()) {
+            val batch = ArrayList(metaBuf)
+            metaBuf.clear()
+            db.upsertMetaBatch(batch)
+        }
+        if (backedBuf.isNotEmpty()) {
+            val batch = ArrayList(backedBuf)
+            backedBuf.clear()
+            db.markBackedBatch(batch)
+        }
     }
 }

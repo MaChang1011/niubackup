@@ -86,6 +86,7 @@ class RecordsActivity : Activity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         val page = Ui.page(this, Ui.Page.RECORDS, "备份记录")
+        ReceiptStore.refreshPinnedPubkey(this)
         val col = page.content
         connPill = Ui.pill(this, "连接中…", Ui.StatusKind.NONE)
         page.headerRight.addView(connPill)
@@ -449,7 +450,7 @@ class RecordsActivity : Activity() {
             try {
                 val fs = PcConn.createFsClient(this) ?: throw IllegalStateException("无设备身份")
                 val tmpDir = File(cacheDir, "restore-tmp")
-                val tmp = fs.download(r.path, r.size, tmpDir, null)
+                val tmp = fs.download(r.path, r.size, r.sha256, tmpDir, null)
                 fs.close()
                 val uri = MediaStoreHelper.publishToRestoreFolder(
                     this, tmp, r.path.substringAfterLast('/')
@@ -538,7 +539,7 @@ class RecordsActivity : Activity() {
                 else -> r.integrity ?: ""
             }
             val receipt = if (r.path in receiptPaths) " · 回执已验证 ✓" else ""
-            meta.text = "${fmtSize(r.size)} · ${fmtTimeHM(r.backedAt)} · $integrity$receipt"
+            meta.text = "${Ui.humanSize(r.size)} · ${fmtTimeHM(r.backedAt)} · $integrity$receipt"
             val playable = MediaStoreHelper.isPlayableName(fname)
             playBtn.visibility = if (playable) View.VISIBLE else View.GONE
             playBtn.setOnClickListener { play(r) }
@@ -600,13 +601,6 @@ class RecordsActivity : Activity() {
     private fun fmtTimeHM(ms: Long): String =
         if (ms <= 0) "" else SimpleDateFormat("HH:mm", Locale.US).format(Date(ms))
 
-    private fun fmtSize(bytes: Long): String = when {
-        bytes < 0 -> "?"
-        bytes < 1024 -> "$bytes B"
-        bytes < 1024 * 1024 -> "%.1f KB".format(bytes / 1024.0)
-        bytes < 1024L * 1024 * 1024 -> "%.1f MB".format(bytes / 1024.0 / 1024)
-        else -> "%.2f GB".format(bytes / 1024.0 / 1024 / 1024)
-    }
 
     companion object {
         /** Design v1.3: records render 20 per page (5,412 ≈ 271 pages). */

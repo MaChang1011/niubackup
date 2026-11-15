@@ -124,6 +124,20 @@ object Ui {
     fun dp(ctx: Context, v: Int): Int = (v * ctx.resources.displayMetrics.density).toInt()
     fun dp(ctx: Context, v: Float): Int = (v * ctx.resources.displayMetrics.density).toInt()
 
+    /**
+     * The one byte-size format for every page: B / KB %.0f / MB %.1f /
+     * GB %.2f — the same口径 the backup progress card established. The
+     * per-activity fmtSize/fmtBytes copies disagreed on KB precision
+     * and are gone (walkthrough #33). Negative means "unknown size".
+     */
+    fun humanSize(bytes: Long): String = when {
+        bytes < 0 -> "?"
+        bytes < 1024 -> "$bytes B"
+        bytes < 1024 * 1024 -> "%.0f KB".format(bytes / 1024.0)
+        bytes < 1024 * 1024 * 1024 -> "%.1f MB".format(bytes / 1024.0 / 1024)
+        else -> "%.2f GB".format(bytes / 1024.0 / 1024 / 1024)
+    }
+
     fun font(weight: Int): Typeface = when {
         weight >= 800 -> Typeface.create("sans-serif", Typeface.BOLD)
         weight >= 600 -> Typeface.create("sans-serif-medium", Typeface.NORMAL)

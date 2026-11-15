@@ -4,6 +4,7 @@ import java.io.File;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
+import java.nio.file.StandardCopyOption;
 import java.nio.file.StandardOpenOption;
 import java.util.ArrayList;
 import java.util.HashMap;
@@ -18,8 +19,10 @@ import java.util.Set;
  * M4a kept only the latest receipt (last-receipt.json). For the §6.1 status
  * badges and the §6.4 free-up-space gate the phone needs the UNION of all
  * sessions' receipts: every verified signed receipt block is kept, and
- * {@link #loadMerged} verifies each signature (ECDSA P-256 against the
- * public key embedded in the block) and merges the file lists — a file
+ * {@link #loadMerged} verifies each signature (ECDSA P-256; against the
+ * PINNED PC key when one is stored — see {@link #setPinnedPubkey} — and
+ * only otherwise against the public key embedded in the block) and merges
+ * the file lists — a file
  * counts as "backed up" only when it appears in a receipt whose signature
  * verifies.
  *
@@ -41,11 +44,62 @@ public final class ReceiptStore {
 
     private ReceiptStore() { }
 
+    // ------------------------------------------------------ key pinning
+
+    /**
+     * The account's PC receipt-signing key, pinned from provisioning
+     * (walkthrough fix #2). While a pin is known, receipt verification
+     * trusts ONLY this key and ignores the public key embedded in each
+     * block — an embedded key proves nothing on its own (anyone can sign
+     * a block with their own key and attach the matching key). The
+     * embedded key remains the fallback only until the first provisioning
+     * fetch lands a pin (and in dev mode, where no provisioning exists).
+     * The live PC's key is a persistent data-dir key, so receipts issued
+     * before the pin existed verify against it unchanged.
+     */
+    private static volatile String pinnedPubkey;
+
+    public static void setPinnedPubkey(String pub) {
+        pinnedPubkey = (pub == null || pub.isEmpty()) ? null : pub;
+    }
+
+    static String pinnedPubkey() {
+        return pinnedPubkey;
+    }
+
+    /** Load the pin from SecureStore (any Context; call at app/activity
+     *  start and after a provisioning fetch). */
+    public static void refreshPinnedPubkey(android.content.Context ctx) {
+        try {
+            setPinnedPubkey(SecureStore.INSTANCE.get(ctx, SecureStore.KEY_PC_PUBKEY));
+        } catch (Throwable ignore) {
+            // Best effort: verification keeps whatever pin it had.
+        }
+    }
+
+    /**
+     * Verify one receipt block: against the pinned PC key when pinned,
+     * else against the block's embedded key (dev fallback).
+     */
+    static boolean verifyReceipt(String doc, String sig, String embeddedPub) {
+        String pin = pinnedPubkey;
+        String key = pin != null ? pin : embeddedPub;
+        return key != null && BackupClient.verifyEcdsa(doc, sig, key);
+    }
+
     static File receiptsDir(File filesDir) {
         return new File(filesDir, "receipts");
     }
 
     private static final Object SAVE_LOCK = new Object();
+
+    // ---- loadMerged result cache (walkthrough fix #12) ----
+    private static volatile String cacheFingerprint;
+    private static volatile Map<String, ReceiptFile> cacheMerged;
+
+    /** Appends since the last compaction pass (guarded by SAVE_LOCK). */
+    private static int appendsSinceCompact;
+    private static final int COMPACT_EVERY_APPENDS = 2000;
 
     /**
      * Persist one signed block ({receipt, signature, pubkey} JSON) verbatim:
@@ -64,10 +118,90 @@ public final class ReceiptStore {
             synchronized (SAVE_LOCK) {
                 Files.write(f.toPath(), line,
                         StandardOpenOption.CREATE, StandardOpenOption.APPEND);
+                if (++appendsSinceCompact >= COMPACT_EVERY_APPENDS) {
+                    appendsSinceCompact = 0;
+                    compactLocked(f);
+                }
             }
         } catch (Exception ignore) {
             // A failed receipt save must never fail the backup itself; the
             // caller still has last-receipt.json from the M4a path.
+        }
+    }
+
+    /**
+     * Rewrite receipts.jsonl keeping, per file path, only the blocks that
+     * are the NEWEST voucher for at least one path (a file's evidence is
+     * its newest block; older blocks vouching only for superseded files
+     * are dead weight). Blocks that cannot be parsed are kept —
+     * unjudgeable evidence is never dropped. Runs under SAVE_LOCK from
+     * save(); best effort: on any failure the append-only file is left
+     * exactly as it was.
+     */
+    private static void compactLocked(File jsonl) {
+        try {
+            List<String> lines = new ArrayList<>();
+            for (String line : Files.readAllLines(jsonl.toPath(), StandardCharsets.UTF_8)) {
+                String t = line.trim();
+                if (!t.isEmpty()) lines.add(t);
+            }
+            // path -> {ts, blockIndex} of its newest voucher block
+            Map<String, long[]> newest = new HashMap<>();
+            List<List<String>> blockPaths = new ArrayList<>();
+            for (int i = 0; i < lines.size(); i++) {
+                List<String> paths = new ArrayList<>();
+                try {
+                    String doc = extractDoc(lines.get(i));
+                    if (doc != null) {
+                        long ts = MiniJson.num(doc, "ts", 0);
+                        for (String obj : arrayObjects(doc, "files")) {
+                            String p = MiniJson.str(obj, "path");
+                            if (p == null) continue;
+                            paths.add(p);
+                            long[] cur = newest.get(p);
+                            if (cur == null || ts > cur[0]
+                                    || (ts == cur[0] && i > (int) cur[1])) {
+                                newest.put(p, new long[]{ts, i});
+                            }
+                        }
+                    }
+                } catch (Exception ignore) {
+                    // Unparseable block: kept by the isEmpty rule below.
+                }
+                blockPaths.add(paths);
+            }
+            StringBuilder kept = new StringBuilder();
+            int keptCount = 0;
+            for (int i = 0; i < lines.size(); i++) {
+                List<String> paths = blockPaths.get(i);
+                boolean keep = paths.isEmpty(); // unjudgeable: keep
+                if (!keep) {
+                    for (String p : paths) {
+                        long[] nw = newest.get(p);
+                        if (nw != null && nw[1] == i) {
+                            keep = true;
+                            break;
+                        }
+                    }
+                }
+                if (keep) {
+                    kept.append(lines.get(i)).append('\n');
+                    keptCount++;
+                }
+            }
+            if (keptCount >= lines.size()) return; // nothing to reclaim
+            File tmp = new File(jsonl.getParentFile(), "receipts.jsonl.tmp");
+            Files.write(tmp.toPath(), kept.toString().getBytes(StandardCharsets.UTF_8),
+                    StandardOpenOption.CREATE, StandardOpenOption.TRUNCATE_EXISTING);
+            try {
+                Files.move(tmp.toPath(), jsonl.toPath(),
+                        StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
+            } catch (Exception atomicUnsupported) {
+                Files.move(tmp.toPath(), jsonl.toPath(),
+                        StandardCopyOption.REPLACE_EXISTING);
+            }
+        } catch (Exception ignore) {
+            // Housekeeping only; the append-only file stays valid.
         }
     }
 
@@ -77,6 +211,16 @@ public final class ReceiptStore {
      * any legacy receipt-*.json files, and the legacy last-receipt.json.
      */
     public static Map<String, ReceiptFile> loadMerged(File filesDir) {
+        // Result cache (walkthrough fix #12): verification is the
+        // expensive part (one ECDSA check per stored block, thousands of
+        // blocks) and callers re-merge on every page refresh. The
+        // fingerprint covers every input file, so any append,
+        // compaction or legacy-file change misses the cache and
+        // re-verifies from disk.
+        String fp = fingerprint(filesDir);
+        if (fp != null && fp.equals(cacheFingerprint) && cacheMerged != null) {
+            return cacheMerged;
+        }
         Map<String, ReceiptFile> out = new HashMap<>();
         List<String> blocks = new ArrayList<>();
         File dir = receiptsDir(filesDir);
@@ -110,8 +254,9 @@ public final class ReceiptStore {
                 String doc = extractDoc(stored);
                 String sig = MiniJson.str(stored, "signature");
                 String pub = MiniJson.str(stored, "pubkey");
-                if (doc == null || sig == null || pub == null) continue;
-                if (!BackupClient.verifyEcdsa(doc, sig, pub)) continue; // forged/corrupt: ignore
+                if (doc == null || sig == null) continue;
+                if (pub == null && pinnedPubkey == null) continue;
+                if (!verifyReceipt(doc, sig, pub)) continue; // forged/corrupt: ignore
                 long ts = MiniJson.num(doc, "ts", 0);
                 for (String obj : arrayObjects(doc, "files")) {
                     ReceiptFile rf = new ReceiptFile();
@@ -127,7 +272,40 @@ public final class ReceiptStore {
                 // Skip unreadable receipt files; others still count.
             }
         }
+        if (fp != null) {
+            cacheFingerprint = fp;
+            cacheMerged = out;
+        }
         return out;
+    }
+
+    /** Fingerprint of every file loadMerged reads; null when unstat-able. */
+    private static String fingerprint(File filesDir) {
+        try {
+            File dir = receiptsDir(filesDir);
+            File jsonl = new File(dir, "receipts.jsonl");
+            StringBuilder sb = new StringBuilder();
+            sb.append(jsonl.isFile() ? jsonl.length() : -1).append('/')
+                    .append(jsonl.isFile() ? jsonl.lastModified() : -1);
+            File legacy = new File(filesDir, "last-receipt.json");
+            sb.append('|').append(legacy.isFile() ? legacy.length() : -1)
+                    .append('/').append(legacy.isFile() ? legacy.lastModified() : -1);
+            File[] kids = dir.listFiles((d, name) -> name.endsWith(".json"));
+            long total = 0;
+            long maxMt = 0;
+            int n = 0;
+            if (kids != null) {
+                for (File k : kids) {
+                    n++;
+                    total += k.length();
+                    maxMt = Math.max(maxMt, k.lastModified());
+                }
+            }
+            sb.append('|').append(n).append('/').append(total).append('/').append(maxMt);
+            return sb.toString();
+        } catch (Exception e) {
+            return null;
+        }
     }
 
     /**

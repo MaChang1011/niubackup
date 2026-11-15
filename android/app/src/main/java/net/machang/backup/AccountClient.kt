@@ -17,7 +17,7 @@ import java.net.URL
  *  - POST /api/auth/logout (bearer) -> revokes the presented token
  *  - POST /api/devices/register (session) {kind,name} -> {device_id, device_token} (token once)
  *  - GET  /api/devices (session or device bearer) -> {devices:[...]}
- *  - GET  /api/provisioning (session or device bearer) -> {public_node, network_name, network_secret}
+ *  - GET  /api/provisioning (session or device bearer) -> {public_node, network_name, network_secret, pc_pubkey?}
  *  - POST /api/license/validate {device_id, device_token} -> {valid, reason}
  *  - POST /api/session-logs (device bearer) {files_count, bytes, result}
  */
@@ -40,7 +40,11 @@ class AccountClient(private val baseUrl: String) {
     )
 
     data class Provisioning(
-        val publicNode: String, val networkName: String, val networkSecret: String
+        val publicNode: String, val networkName: String, val networkSecret: String,
+        /** The account's current PC receipt-signing public key (base64
+         *  X.509), or null when the account has no PC yet. The phone pins
+         *  it and verifies receipts against it alone (walkthrough #2). */
+        val pcPubkey: String?
     )
 
     private fun normalize(url: String): String = url.trim().trimEnd('/')
@@ -165,7 +169,8 @@ class AccountClient(private val baseUrl: String) {
         val r = request("GET", "/api/provisioning", bearer, null)
         return Provisioning(
             r.getString("public_node"), r.getString("network_name"),
-            r.getString("network_secret")
+            r.getString("network_secret"),
+            r.optString("pc_pubkey", "").ifEmpty { null }
         )
     }
 
