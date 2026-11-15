@@ -7,6 +7,8 @@ import java.net.*;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
+import java.nio.ByteBuffer;
+import java.nio.channels.FileChannel;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.*;
 import java.nio.file.attribute.PosixFilePermissions;
@@ -19,6 +21,7 @@ import java.time.LocalTime;
 import java.util.*;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.RejectedExecutionException;
@@ -56,7 +59,7 @@ import com.sun.net.httpserver.HttpServer;
  *  - File-service mode (HELLO mode="fs"): LIST / READ (base64 ranged chunk,
  *    1 MB cap) / THUMB over the same authenticated connection.
  *  - Thumbnails at ingest (§7.1): jpg/png via ImageIO, videos via ffmpeg,
- *    HEIC via ImageMagick convert — 320px long edge into &lt;dataDir&gt;/thumbs/.
+ *    HEIC via ffmpeg — 320px long edge into &lt;dataDir&gt;/thumbs/.
  *    Thumbnail failures never fail a backup.
  *  - --verify mode: re-hash stored files against the files table, report
  *    mismatches, update integrity flags.
@@ -122,7 +125,6 @@ public class BackupReceiver {
     PrivateKey signKey;
     PublicKey signPub;
     boolean ffmpegPresent;
-    boolean convertPresent;
 
     // M4c account mode (set from main before serve())
     boolean accountMode;
@@ -141,13 +143,115 @@ public class BackupReceiver {
      */
     final Set<String> activeBackupDirs = ConcurrentHashMap.newKeySet();
 
+    /**
+     * Live per-device backup progress (2026-10-31): one entry per active
+     * backup session, mutated by the session's worker thread as each
+     * manifest round and each file transfer advances. The control API's
+     * /progress endpoint snapshots these; the Tauri shell polls at 1.5 s.
+     */
+    static final class Progress {
+        final String deviceDirKey;
+        final String deviceId;
+        final String deviceName;
+        volatile String state;            // "idle" | "running" | "done"
+        volatile int roundIndex = 0;
+        volatile int roundTotal = -1;
+        volatile int roundFileIndex = 0;
+        volatile int roundFileTotal = 0;
+        volatile long roundBytesDone = 0;
+        volatile long roundBytesTotal = 0;
+        volatile long sessionBytesOk = 0;
+        volatile long sessionBytesSkipped = 0;
+        volatile long sessionBytesFailed = 0;
+        volatile int filesOk = 0, filesSkipped = 0, filesFailed = 0;
+        volatile String currentPath = "";
+        volatile long updatedAtMs;
+        Progress(String deviceDirKey, String deviceId, String deviceName) {
+            this.deviceDirKey = deviceDirKey;
+            this.deviceId = deviceId;
+            this.deviceName = deviceName;
+            this.state = "idle";
+            this.updatedAtMs = System.currentTimeMillis();
+        }
+        void touch() { updatedAtMs = System.currentTimeMillis(); }
+    }
+    final ConcurrentHashMap<String, Progress> progressByDir = new ConcurrentHashMap<>();
+
+    /**
+     * 缩略图后台队列（走查 #5）：单线程、有界 256。生成缩略图（ImageIO
+     * 全图解码 / ffmpeg 解码）最坏耗时几十秒，不能堵停等式的传输
+     * 主链；recordVerified 只投递、生成完回填记录行。队列满直接丢弃
+     * （记录行 thumb 留 null，前端回退类型图标）。守护线程，随进程退出。
+     */
+    final ExecutorService thumbExecutor = new ThreadPoolExecutor(
+            1, 1, 0L, TimeUnit.MILLISECONDS,
+            new ArrayBlockingQueue<>(256),
+            task -> {
+                Thread t = new Thread(task, "nb-thumb");
+                t.setDaemon(true);
+                return t;
+            });
+
+    /**
+     * 照片智能一期分析队列：与缩略图队列并列，单线程、有界 256、
+     * 守护线程 nb-intel。分析（EXIF 解析）是备份的下游，失败/丢弃
+     * 都不影响备份语义；队列满丢弃的由启动补跑线程扫表兜底（见
+     * startIntelBackfill）。
+     */
+    final ExecutorService intelExecutor = new ThreadPoolExecutor(
+            1, 1, 0L, TimeUnit.MILLISECONDS,
+            new ArrayBlockingQueue<>(256),
+            task -> {
+                Thread t = new Thread(task, "nb-intel");
+                t.setDaemon(true);
+                return t;
+            });
+
+    /**
+     * 三期聚类质心缓存（进程级、懒加载）：personId → 归一化质心，
+     * 与成员数。nb-intel 是单线程串行跑 face 阶段，天然串行；
+     * synchronized(faceCluster) 只是把控制 API 的一键清除
+     * （invalidateFaceClusterCache）也纳进同一把锁。质心从 faces
+     * 表重建（成员 embedding 均值再归一化），进程重启自动恢复，
+     * 无需落盘。
+     */
+    final Map<Long, float[]> faceCentroids = new HashMap<>();
+    final Map<Long, Integer> faceCentroidCounts = new HashMap<>();
+    boolean faceCentroidsLoaded = false;
+
     /** Claim the single backup slot for a device dir; false when already running. */
     boolean tryBeginBackup(Path deviceDir) {
-        return activeBackupDirs.add(deviceDir.toAbsolutePath().normalize().toString());
+        String key = deviceDir.toAbsolutePath().normalize().toString();
+        if (!activeBackupDirs.add(key)) return false;
+        String deviceId = deviceDir.getFileName() == null ? "" : deviceDir.getFileName().toString();
+        progressByDir.put(key, new Progress(key, deviceId, deviceId));
+        return true;
     }
 
     void endBackup(Path deviceDir) {
-        activeBackupDirs.remove(deviceDir.toAbsolutePath().normalize().toString());
+        String key = deviceDir.toAbsolutePath().normalize().toString();
+        activeBackupDirs.remove(key);
+        // 条目保留并标 done（走查 #28）：壳在会话刚结束时还能从 /progress
+        // 读到终态，30 秒后由 ControlApi.progress() 顺带清理。此前是先
+        // remove 再给已摘下的孤儿对象赋值，done 态永远传不出去。
+        Progress p = progressByDir.get(key);
+        if (p != null) {
+            p.state = "done";
+            p.touch();
+        }
+    }
+
+    /** Push the current round's live progress into the device's Progress object. */
+    void pushRoundProgress(Progress p, RoundResult rr, int skippedCount) {
+        p.filesOk = rr.filesOk;
+        p.filesSkipped = skippedCount;
+        p.filesFailed = rr.filesFailed;
+        p.roundFileIndex = rr.roundFileIndex;
+        p.roundFileTotal = rr.roundFileTotal;
+        p.roundBytesDone = rr.roundBytesDone;
+        p.roundBytesTotal = rr.roundBytesTotal;
+        p.currentPath = rr.currentPath;
+        p.touch();
     }
 
     // Tauri shell control API (--control): loopback-only JSON HTTP API.
@@ -407,8 +511,7 @@ public class BackupReceiver {
 
     void detectTools() {
         ffmpegPresent = onPath("ffmpeg");
-        convertPresent = onPath("convert");
-        log("tools: ffmpeg=" + ffmpegPresent + ", imagemagick-convert=" + convertPresent
+        log("tools: ffmpeg=" + ffmpegPresent
                 + ", easytier-cli=" + onPath("easytier-cli"));
     }
 
@@ -551,6 +654,7 @@ public class BackupReceiver {
                     + ", target dir " + targetRoot + ", data dir " + dataDir
                     + ", allowV1=" + allowV1 + ", allowRelay=" + allowRelay
                     + ", accountMode=" + accountMode);
+            startIntelBackfill();
             while (true) {
                 Socket s;
                 try {
@@ -584,7 +688,10 @@ public class BackupReceiver {
 
     void handle(Socket s) throws Exception {
         s.setSoTimeout(120_000);
-        InputStream in = s.getInputStream();
+        // 会话入口、唯一一处包装（走查 #15）：readLine 逐字节读行与 copyN
+        // 成块读文件字节共用这一个缓冲流——读行从此走内存缓冲、协议语义
+        // 不变。不要再对 in 做第二次包装（见 Wire 类注释）。
+        InputStream in = new BufferedInputStream(s.getInputStream(), 64 * 1024);
         OutputStream out = new BufferedOutputStream(s.getOutputStream());
 
         String hello = Wire.readLine(in);
@@ -732,17 +839,45 @@ public class BackupReceiver {
         return null;
     }
 
+    /** receiverSideCost 的缓存条目：cost 可为 null（未知），atMs 为查询时刻。 */
+    private static final class CostEntry {
+        final Integer cost;
+        final long atMs;
+        CostEntry(Integer cost, long atMs) { this.cost = cost; this.atMs = atMs; }
+    }
+
+    private static final ConcurrentHashMap<String, CostEntry> COST_CACHE = new ConcurrentHashMap<>();
+    private static final long COST_CACHE_MS = 5000;
+
     /**
      * Our own view of the tunnel to the client: parse `easytier-cli peer` for the
      * row of the client IP. Cost 1 = p2p, >=2 = relay(n). Null = unknown
      * (CLI missing, timed out, or the peer is not listed — e.g. same-host tests).
+     *
+     * The CLI must be pointed at the sidecar's RPC portal
+     * (MeshSidecar.RPC_PORT): without --rpc-portal it queries the default
+     * portal, finds no such instance there, and this check silently always
+     * returned null — the §5.5 receiver-side re-check never actually ran.
+     * Results, null included, are cached per client IP for COST_CACHE_MS
+     * so a burst of HELLOs does not fork a CLI process per attempt.
      */
     static Integer receiverSideCost(String clientIp) {
         if (clientIp == null || !onPath("easytier-cli")) return null;
+        CostEntry hit = COST_CACHE.get(clientIp);
+        if (hit != null && System.currentTimeMillis() - hit.atMs < COST_CACHE_MS) {
+            return hit.cost;
+        }
+        Integer cost = queryReceiverSideCost(clientIp);
+        COST_CACHE.put(clientIp, new CostEntry(cost, System.currentTimeMillis()));
+        return cost;
+    }
+
+    private static Integer queryReceiverSideCost(String clientIp) {
         Path tmp = null;
         try {
             tmp = Files.createTempFile("etpeer", ".txt");
-            Process p = new ProcessBuilder("easytier-cli", "peer")
+            Process p = new ProcessBuilder("easytier-cli",
+                    "--rpc-portal", "127.0.0.1:" + MeshSidecar.RPC_PORT, "peer")
                     .redirectOutput(tmp.toFile())
                     .redirectErrorStream(true)
                     .start();
@@ -775,7 +910,11 @@ public class BackupReceiver {
         }
         if (auth.mode.equals("fs")) {
             // fs sessions are read-only and unlimited — no backup slot.
-            Wire.writeLine(out, "HELLO_ACK {\"ok\":true,\"batch\":1,\"streamhash\":1}");
+            // intel:1 — 照片智能一期能力位（设计 §5.2）：本会话可发
+            // INTEL 命令取单文件拍摄元数据。只加在 fs 的 ack 上；备份
+            // 模式不发。老客户端只判 HELLO_ACK 前缀，多一个字段无感。
+            // search:1 — 手机搜电脑记录能力位：本会话可发 SEARCH 命令。
+            Wire.writeLine(out, "HELLO_ACK {\"ok\":true,\"batch\":1,\"streamhash\":1,\"intel\":1,\"search\":1}");
             log("v2 session start: user=" + auth.userId + " device=" + auth.deviceId + " mode=" + auth.mode);
             handleFs(in, out, auth);
             return;
@@ -863,6 +1002,8 @@ public class BackupReceiver {
      */
     void runBackupSession(InputStream in, OutputStream out, Path deviceDir, Auth auth) throws Exception {
         List<String> ok = new ArrayList<>();
+        Progress prog = progressByDir.get(deviceDir.toAbsolutePath().normalize().toString());
+        if (prog != null) prog.state = "running";
         List<String> skipped = new ArrayList<>();
         List<String> failed = new ArrayList<>();
         List<Entry> allEntries = new ArrayList<>(); // every round, for the signed receipt
@@ -922,12 +1063,22 @@ public class BackupReceiver {
             }
             if ("BYE".equals(terminator)) { byeConsumed = true; break; }
             rounds++;
+            if (prog != null) {
+                prog.roundIndex = rounds;
+                prog.touch();
+            }
             boolean batchRound = "BATCH-END".equals(terminator);
             RoundResult rr = runManifestRound(in, out, deviceDir, auth, round, batchRound,
-                    ok, skipped, failed);
+                    ok, skipped, failed, prog);
             pendingMismatch = rr.pendingMismatch;
             pendingReceipt = rr.pendingReceipt;
             sessionBytes += rr.bytes;
+            if (prog != null) {
+                prog.sessionBytesOk += rr.sessionBytesOk;
+                prog.sessionBytesSkipped += rr.sessionBytesSkipped;
+                prog.sessionBytesFailed += rr.sessionBytesFailed;
+                prog.touch();
+            }
             allEntries.addAll(round);
             if (rr.byeReceived) { byeConsumed = true; break; }
             if (terminator == null || "MANIFEST-END".equals(terminator) || rr.senderGone) break;
@@ -963,6 +1114,16 @@ public class BackupReceiver {
     static final class RoundResult {
         long bytes;
         boolean senderGone;
+        /** Progress snapshot for the control API /progress endpoint. */
+        int roundFileTotal;      // files actually to receive this round (after skip)
+        int roundFileIndex;      // index of the in-flight file (1-based)
+        long roundBytesTotal;    // size of the in-flight file
+        long roundBytesDone;     // bytes of the in-flight file written so far
+        long sessionBytesOk;     // bytes of files counted ok this round
+        long sessionBytesSkipped;
+        long sessionBytesFailed;
+        int filesOk, filesSkipped, filesFailed;
+        String currentPath = "";
         /** The client sent BYE mid-round (a paused session): the round's
          *  un-sent wants are simply not transferred — neither ok nor
          *  failed — and the session closes through the normal epilogue. */
@@ -987,11 +1148,26 @@ public class BackupReceiver {
      */
     RoundResult runManifestRound(InputStream in, OutputStream out, Path deviceDir, Auth auth,
                                  List<Entry> manifest, boolean batchRound,
-                                 List<String> ok, List<String> skipped, List<String> failed) throws Exception {
+                                 List<String> ok, List<String> skipped, List<String> failed,
+                                 Progress prog) throws Exception {
         RoundResult rr = new RoundResult();
         // ---- decide ----
         List<Entry> toSend = new ArrayList<>();
         Map<String, Entry> byPath = new HashMap<>();
+        // 决策前整轮预取文件行（走查 #6）：逐个 findFile 是一轮几百次
+        // 监视器往返；预取失败回退逐个查（fileRows=null）。轮内对同一
+        // 路径的记录写入发生在该路径决策之后，不影响其他路径的判定。
+        Map<String, FileRow> fileRows = null;
+        if (auth != null) {
+            try {
+                List<String> paths = new ArrayList<>(manifest.size());
+                for (Entry e : manifest) paths.add(e.path);
+                fileRows = store.findFiles(auth.userId, auth.deviceId, paths);
+            } catch (Exception ex) {
+                log("file-row prefetch failed, per-file fallback: " + ex);
+                fileRows = null;
+            }
+        }
         for (Entry e : manifest) {
             Path dest = safeResolve(deviceDir, e.path);
             if (dest == null) {
@@ -1012,13 +1188,16 @@ public class BackupReceiver {
             // Stream-hash entries key the row match on size+mtime instead of
             // the (unknown) content hash; the row's stored hash stands.
             if (auth != null) {
-                FileRow row = store.findFile(auth.userId, auth.deviceId, e.path);
+                FileRow row = fileRows != null ? fileRows.get(e.path)
+                        : store.findFile(auth.userId, auth.deviceId, e.path);
                 if (row != null && "ok".equals(row.integrity)
                         && Files.isRegularFile(dest) && Files.size(dest) == e.size
                         && (e.stream
                             ? (row.size == e.size && row.mtime == e.mtime)
                             : (row.size == e.size && row.sha256.equals(e.sha)))) {
                     skipped.add(e.path);
+                    rr.sessionBytesSkipped += e.size;
+                    if (prog != null) { prog.sessionBytesSkipped += e.size; prog.touch(); }
                     // Per-file receipt for the skip: the record already
                     // vouches for this exact content, so the phone gets its
                     // deletion-gate evidence even if the session dies later.
@@ -1029,6 +1208,7 @@ public class BackupReceiver {
             if (!e.stream && Files.isRegularFile(dest) && Files.size(dest) == e.size
                     && Hash.sha256(dest).equals(e.sha)) {
                 skipped.add(e.path);
+                rr.sessionBytesSkipped += e.size;
                 if (auth != null) {
                     recordVerified(auth, e, dest);
                     sendFileReceipt(out, auth, e.path, e.size, e.sha);
@@ -1085,9 +1265,17 @@ public class BackupReceiver {
             Wire.writeLine(out, "{\"path\":\"" + MiniJson.esc(e.path) + "\",\"offset\":" + offset + "}");
         }
         Wire.writeLine(out, "READY");
+        rr.roundFileTotal = toSend.size();
+        rr.roundFileIndex = 0;
+        rr.roundBytesTotal = 0;
+        rr.roundBytesDone = 0;
         log("manifest: " + manifest.size() + " files, " + skipped.size() + " skipped, "
                 + toSend.size() + " to receive" + (batchRound ? " (batch round)" : ""));
 
+        rr.filesSkipped = skipped.size();
+        rr.sessionBytesSkipped = 0; // skipped bytes not tracked per-file; the count is what the UI shows
+        rr.filesOk = 0;
+        rr.filesFailed = 0;
         // ---- transfer, stop-and-wait per file ----
         Entry lastStreamDone = null; // stream entry whose cross-check window is open
         Entry pendingReceipt = null; // that entry's per-file receipt, held for the window
@@ -1095,6 +1283,7 @@ public class BackupReceiver {
             String hdr = Wire.readLine(in);
             if (hdr == null) {
                 for (int j = i; j < toSend.size(); j++) failed.add(toSend.get(j).path);
+                rr.filesFailed += toSend.size() - i;
                 log("sender stopped early");
                 rr.senderGone = true;
                 break;
@@ -1117,6 +1306,7 @@ public class BackupReceiver {
                 hdr = Wire.readLine(in);
                 if (hdr == null) {
                     for (int j = i; j < toSend.size(); j++) failed.add(toSend.get(j).path);
+                    rr.filesFailed += toSend.size() - i;
                     log("sender stopped early");
                     rr.senderGone = true;
                     break;
@@ -1149,11 +1339,13 @@ public class BackupReceiver {
                 String fpath = MiniJson.str(fjson, "path");
                 if (fpath == null || !fpath.equals(toSend.get(i).path)) {
                     for (int j = i; j < toSend.size(); j++) failed.add(toSend.get(j).path);
+                    rr.filesFailed += toSend.size() - i;
                     log("protocol violation in FILE-ERROR header: " + hdr);
                     rr.senderGone = true;
                     break;
                 }
                 failed.add(fpath);
+                rr.filesFailed++;
                 log("sender could not open " + fpath + " (" + MiniJson.str(fjson, "error")
                         + ") — counted failed, batch continues");
                 continue;
@@ -1170,21 +1362,60 @@ public class BackupReceiver {
             Entry e = byPath.get(fpath);
             if (e == null || bytes < 0 || bytes != e.size - e.offset) {
                 for (int j = i; j < toSend.size(); j++) failed.add(toSend.get(j).path);
+                rr.filesFailed += toSend.size() - i;
                 log("protocol violation in FILE header: " + hdr);
                 rr.senderGone = true;
                 break;
             }
+            // Progress: mark this file in flight before the transfer starts.
+            rr.roundFileIndex = i + 1;
+            rr.currentPath = e.path;
+            rr.roundBytesTotal = e.size;
+            rr.roundBytesDone = e.offset;
+            if (prog != null) pushRoundProgress(prog, rr, skipped.size());
             Files.createDirectories(e.dest.getParent());
             if (e.offset == 0) {
                 Files.deleteIfExists(e.part);
                 Files.deleteIfExists(e.meta);
             }
             writePartMeta(e); // records source size+mtime for cross-session invalidation
+            // 边收边算（走查 #8，仅非流式路径）：摘要覆盖「.part 已有前缀
+            // + 本次新收字节」，落盘后直接比对清单哈希，免去整文件重读；
+            // 续传时前缀先从 .part 补喂一遍（只读 offset 字节，仍小于
+            // 整文件）。流式路径口径不变（下方对组装好的文件整体算）。
+            MessageDigest rxDigest = null;
+            if (!e.stream) {
+                rxDigest = Hash.digest();
+                if (e.offset > 0) {
+                    try (InputStream pin = Files.newInputStream(e.part)) {
+                        byte[] pbuf = new byte[64 * 1024];
+                        long left = e.offset;
+                        while (left > 0) {
+                            int r = pin.read(pbuf, 0, (int) Math.min(pbuf.length, left));
+                            if (r == -1) break;
+                            rxDigest.update(pbuf, 0, r);
+                            left -= r;
+                        }
+                    }
+                }
+            }
             try (OutputStream fos = Files.newOutputStream(e.part,
                     StandardOpenOption.CREATE, StandardOpenOption.WRITE, StandardOpenOption.APPEND)) {
-                copyN(in, fos, bytes);
+                final long baseOffset = e.offset;
+                copyN(in, fos, bytes, written -> {
+                    rr.roundBytesDone = baseOffset + written;
+                    if (prog != null) pushRoundProgress(prog, rr, skipped.size());
+                }, rxDigest);
             }
             rr.bytes += bytes;
+            rr.roundBytesDone = rr.roundBytesTotal; // file complete
+            if (prog != null) {
+                pushRoundProgress(prog, rr, skipped.size());
+                // File will be counted ok or failed below; for live progress we
+                // update session bytes the moment the transfer completes (optimistic).
+                prog.sessionBytesOk += e.size;
+                prog.touch();
+            }
             if (e.stream) {
                 // Stream-hash: the receiver hashes the ASSEMBLED file;
                 // that hash becomes the record + receipt value and goes
@@ -1196,6 +1427,9 @@ public class BackupReceiver {
                 Files.deleteIfExists(e.meta);
                 ok.add(e.path);
                 if (auth != null) recordVerified(auth, e, e.dest);
+                rr.filesOk++;
+                rr.sessionBytesOk += e.size;
+                rr.currentPath = "";
                 Wire.writeLine(out, "DONE {\"path\":\"" + MiniJson.esc(e.path)
                         + "\",\"sha256\":\"" + assembled + "\"}");
                 log("received " + e.path + " (" + e.size + " bytes, resumed at " + e.offset
@@ -1205,11 +1439,14 @@ public class BackupReceiver {
                 // closes: a HASH-MISMATCH verdict deletes this copy, and no
                 // receipt may vouch for a deleted file.
                 pendingReceipt = e;
-            } else if (Hash.sha256(e.part).equals(e.sha)) {
+            } else if (Hash.hex(rxDigest.digest()).equals(e.sha)) {
                 promote(e);
                 Files.deleteIfExists(e.meta);
                 ok.add(e.path);
                 if (auth != null) recordVerified(auth, e, e.dest);
+                rr.filesOk++;
+                rr.sessionBytesOk += e.size;
+                rr.currentPath = "";
                 Wire.writeLine(out, "DONE {\"path\":\"" + MiniJson.esc(e.path) + "\"}");
                 // Receiver-side verification against the manifest hash is
                 // final (no client cross-check in hashed mode): sign now.
@@ -1219,6 +1456,9 @@ public class BackupReceiver {
                 Files.deleteIfExists(e.part);
                 Files.deleteIfExists(e.meta);
                 failed.add(e.path);
+                rr.filesFailed++;
+                rr.sessionBytesFailed += e.size;
+                rr.currentPath = "";
                 Wire.writeLine(out, "FAIL {\"path\":\"" + MiniJson.esc(e.path)
                         + "\",\"error\":\"sha256 mismatch\"}");
                 log("FAILED (sha256 mismatch): " + e.path);
@@ -1257,18 +1497,375 @@ public class BackupReceiver {
 
     /** Files-table write for a file whose stored copy is verified (transferred or already present). */
     void recordVerified(Auth auth, Entry e, Path stored) {
-        String thumb = null;
-        try {
-            thumb = makeThumbnail(stored, e.sha);
-        } catch (Exception ex) {
-            log("thumbnail failed for " + e.path + ": " + ex);
-        }
+        // 缩略图异步化（走查 #5）：记录先落库——缩略图已存在（内容寻址，
+        // 同内容复用）就直接带上；不存在则投递后台队列、生成后回填，
+        // 传输主链不等它。队列满丢弃，thumb 暂留 null（前端回退图标）。
+        String thumb = existingThumb(e.sha);
         try {
             store.upsertFile(auth.userId, auth.deviceId, e.path, e.size, e.mtime, e.sha,
                     System.currentTimeMillis(), "ok", thumb);
         } catch (Exception ex) {
             log("record write failed for " + e.path + ": " + ex);
         }
+        if (thumb == null) submitThumbnail(auth, e, stored);
+        submitIntel(auth, e, stored);
+    }
+
+    /** 已生成过的缩略图文件名（内容寻址 <sha256>.jpg），没有返回 null。 */
+    String existingThumb(String sha256) {
+        if (sha256 == null) return null;
+        Path out = dataDir.resolve("thumbs").resolve(sha256 + ".jpg");
+        return Files.isRegularFile(out) ? out.getFileName().toString() : null;
+    }
+
+    /** 投递一个后台缩略图任务：生成后回填记录行；队列满直接丢弃。 */
+    void submitThumbnail(Auth auth, Entry e, Path stored) {
+        try {
+            thumbExecutor.execute(() -> {
+                try {
+                    String thumb = makeThumbnail(stored, e.sha);
+                    if (thumb != null) {
+                        store.updateFileThumb(auth.userId, auth.deviceId, e.path, thumb);
+                    }
+                } catch (Exception ex) {
+                    log("thumbnail failed for " + e.path + ": " + ex);
+                }
+            });
+        } catch (RejectedExecutionException full) {
+            // 队列已满：丢弃这张缩略图（记录行 thumb 保持 null）。
+        }
+    }
+
+    /** 投递一个照片智能一期分析任务：队列满直接丢弃（补跑兜底）。 */
+    void submitIntel(Auth auth, Entry e, Path stored) {
+        try {
+            intelExecutor.execute(() -> {
+                try {
+                    FileRow row = store.findFile(auth.userId, auth.deviceId, e.path);
+                    if (row != null) runIntelAnalysis(row, stored);
+                } catch (Exception ex) {
+                    log("photo intel failed for " + e.path + ": " + ex);
+                }
+            });
+        } catch (RejectedExecutionException full) {
+            // 队列已满：丢弃，启动补跑会重新扫到这个文件。
+        }
+    }
+
+    /** 在 nb-intel 线程上执行一次分析并落账（meta 行 + 状态行）。 */
+    void runIntelAnalysis(FileRow row, Path stored) {
+        PhotoIntel.Outcome o = PhotoIntel.analyze(stored, row.relPath, row.mtime, row.backedAt);
+        try {
+            if (o.meta != null) {
+                store.upsertPhotoMeta(row.id, o.meta.takenAt, o.meta.lat, o.meta.lon,
+                        o.meta.city, o.meta.camera, o.meta.width, o.meta.height,
+                        o.meta.orientation);
+            }
+            store.setAnalysisState(row.id, PhotoIntel.STAGE_EXIF, o.status, o.error);
+        } catch (Exception ex) {
+            log("photo intel store write failed for " + row.relPath + ": " + ex);
+        }
+        // 二期衔接：同一文件在同一条 nb-intel 线程里 exif 之后串行跑 OCR。
+        runOcrStage(row, stored);
+        // 三期衔接：OCR 之后再串行跑人脸阶段。
+        runFaceStage(row, stored);
+    }
+
+    /**
+     * 照片智能二期：OCR 阶段（增量路径由 runIntelAnalysis 衔接，存量
+     * 由回填线程单独投递）。非图片直接落 skipped；开关（meta 表的
+     * intel.ocr.enabled，默认开）关时落 skipped(off)。识别本身在
+     * PhotoOcr 里收敛为 OcrOutcome、永不抛；这里的兜底只防 Store
+     * 写入异常牵连分析线程。
+     */
+    void runOcrStage(FileRow row, Path stored) {
+        try {
+            if (!PhotoIntel.isImagePath(row.relPath)) {
+                store.setAnalysisState(row.id, PhotoIntel.STAGE_OCR,
+                        PhotoIntel.SKIPPED, "not an image");
+                return;
+            }
+            if (!ocrEnabled()) {
+                store.setAnalysisState(row.id, PhotoIntel.STAGE_OCR,
+                        PhotoIntel.SKIPPED, "off");
+                return;
+            }
+            Integer orientation = null;
+            try {
+                PhotoMeta pm = store.getPhotoMetaRo(row.id);
+                if (pm != null) orientation = pm.orientation;
+            } catch (Exception ignore) {
+                // 拿不到方向就按未旋转处理，不阻断识别。
+            }
+            PhotoOcr.OcrOutcome o = PhotoOcr.recognize(stored, row.relPath, orientation);
+            if (PhotoIntel.DONE.equals(o.status)) {
+                store.upsertPhotoText(row.id, o.text, o.blocksJson);
+            }
+            store.setAnalysisState(row.id, PhotoIntel.STAGE_OCR, o.status, o.error);
+        } catch (Exception ex) {
+            log("photo ocr failed for " + row.relPath + ": " + ex);
+            try {
+                store.setAnalysisState(row.id, PhotoIntel.STAGE_OCR,
+                        PhotoIntel.FAILED, String.valueOf(ex));
+            } catch (Exception ignore) { }
+        }
+    }
+
+    /** OCR 开关：meta 表 intel.ocr.enabled，缺省（未设）为开；"0"/"false" 为关。 */
+    boolean ocrEnabled() {
+        try {
+            String v = store.getMeta("intel.ocr.enabled");
+            return v == null || !("0".equals(v.trim())
+                    || "false".equalsIgnoreCase(v.trim()));
+        } catch (Exception e) {
+            return true; // 读不到开关按默认开，别让开关故障关停功能
+        }
+    }
+
+    /** 人脸开关：meta 表 intel.face.enabled，缺省（未设）为开；口径与 OCR 开关一致。 */
+    boolean faceEnabled() {
+        try {
+            String v = store.getMeta("intel.face.enabled");
+            return v == null || !("0".equals(v.trim())
+                    || "false".equalsIgnoreCase(v.trim()));
+        } catch (Exception e) {
+            return true; // 读不到开关按默认开，别让开关故障关停功能
+        }
+    }
+
+    /**
+     * 照片智能三期：人脸阶段（增量路径由 runIntelAnalysis 在 OCR 后
+     * 衔接，存量由回填线程单独投递）。非图片直接落 skipped；开关
+     * （intel.face.enabled，默认开）关时落 skipped(off)。检测 +
+     * 嵌入在 PhotoFace 里收敛为 FaceOutcome；检出的脸先经聚类定
+     * person 再落 faces 表（embedding 只存本地、永不下发）。
+     */
+    void runFaceStage(FileRow row, Path stored) {
+        try {
+            if (!PhotoIntel.isImagePath(row.relPath)) {
+                store.setAnalysisState(row.id, PhotoIntel.STAGE_FACE,
+                        PhotoIntel.SKIPPED, "not an image");
+                return;
+            }
+            if (!faceEnabled()) {
+                store.setAnalysisState(row.id, PhotoIntel.STAGE_FACE,
+                        PhotoIntel.SKIPPED, "off");
+                return;
+            }
+            Integer orientation = null;
+            try {
+                PhotoMeta pm = store.getPhotoMetaRo(row.id);
+                if (pm != null) orientation = pm.orientation;
+            } catch (Exception ignore) {
+                // 拿不到方向就按未旋转处理，不阻断检测。
+            }
+            PhotoFace.FaceOutcome o = PhotoFace.analyze(stored, row.relPath, orientation);
+            if (PhotoIntel.DONE.equals(o.status) && o.faces != null) {
+                // 重跑同一张图先清旧脸再写新脸（单线程串行、无并发写）。
+                store.deleteFacesOfFile(row.id);
+                for (PhotoFace.DetectedFace df : o.faces) {
+                    long personId = assignFacePerson(df.embedding);
+                    FaceInsert ins = new FaceInsert();
+                    ins.personId = personId;
+                    ins.bbox = df.bboxJson();
+                    ins.detScore = df.score;
+                    ins.embedding = PhotoFace.embeddingBytes(df.embedding);
+                    long faceId = store.insertFace(row.id, ins);
+                    if (faceId > 0) store.offerPersonCover(personId, faceId, df.score);
+                }
+            }
+            store.setAnalysisState(row.id, PhotoIntel.STAGE_FACE, o.status, o.error);
+        } catch (Exception ex) {
+            log("photo face failed for " + row.relPath + ": " + ex);
+            try {
+                store.setAnalysisState(row.id, PhotoIntel.STAGE_FACE,
+                        PhotoIntel.FAILED, String.valueOf(ex));
+            } catch (Exception ignore) { }
+        }
+    }
+
+    /**
+     * 聚类归组（设计红线：宁可拆组不可错并）：新脸 embedding 与各
+     * person 质心算余弦，≥ 阈值（PhotoFace.CLUSTER_THRESHOLD）才
+     * 归入最高分的人物，否则新建人物。归入后质心按成员数增量
+     * 更新；回填批量与增量走同一条路径逐个归入，不做事后合并。
+     */
+    long assignFacePerson(float[] embedding) throws Exception {
+        synchronized (faceCentroids) {
+            ensureFaceCentroids();
+            long bestId = -1;
+            double best = -1;
+            for (Map.Entry<Long, float[]> e : faceCentroids.entrySet()) {
+                double s = PhotoFace.cosine(embedding, e.getValue());
+                if (s > best) {
+                    best = s;
+                    bestId = e.getKey();
+                }
+            }
+            if (bestId > 0 && best >= PhotoFace.CLUSTER_THRESHOLD) {
+                int n = faceCentroidCounts.getOrDefault(bestId, 1);
+                float[] c = faceCentroids.get(bestId);
+                double[] sum = new double[PhotoFace.EMB_DIM];
+                for (int i = 0; i < PhotoFace.EMB_DIM; i++) {
+                    sum[i] = (double) c[i] * n + embedding[i];
+                }
+                faceCentroids.put(bestId, PhotoFace.normalize(sum));
+                faceCentroidCounts.put(bestId, n + 1);
+                return bestId;
+            }
+            long pid = store.createPerson();
+            faceCentroids.put(pid, PhotoFace.normalize(embedding.clone()));
+            faceCentroidCounts.put(pid, 1);
+            return pid;
+        }
+    }
+
+    /** 质心缓存懒加载：从 faces 表按 person 汇总成员 embedding 求均值质心。 */
+    private void ensureFaceCentroids() throws Exception {
+        if (faceCentroidsLoaded) return;
+        for (Long pid : store.allPersonIds()) {
+            List<byte[]> embs = store.personEmbeddings(pid);
+            if (embs.isEmpty()) continue;
+            double[] sum = new double[PhotoFace.EMB_DIM];
+            int n = 0;
+            for (byte[] b : embs) {
+                float[] v = PhotoFace.bytesToEmbedding(b);
+                if (v == null) continue;
+                for (int i = 0; i < PhotoFace.EMB_DIM; i++) sum[i] += v[i];
+                n++;
+            }
+            if (n > 0) {
+                faceCentroids.put(pid, PhotoFace.normalize(sum));
+                faceCentroidCounts.put(pid, n);
+            }
+        }
+        faceCentroidsLoaded = true;
+    }
+
+    /** 一键清除人脸数据后调：质心缓存整体作废（下次归组时按空表重建）。 */
+    void invalidateFaceClusterCache() {
+        synchronized (faceCentroids) {
+            faceCentroids.clear();
+            faceCentroidCounts.clear();
+            faceCentroidsLoaded = false;
+        }
+    }
+
+    /** 记录行 → 本地副本路径（账号模式布局优先，v1 布局兜底）；不在盘上返回 null。 */
+    Path storedPathFor(FileRow row) {
+        Path p = safeResolve(targetRoot.resolve("users").resolve(row.userId)
+                .resolve("devices").resolve(row.deviceId), row.relPath);
+        if (p != null && Files.isRegularFile(p)) return p;
+        p = safeResolve(targetRoot.resolve(row.deviceId), row.relPath);
+        return p != null && Files.isRegularFile(p) ? p : null;
+    }
+
+    private volatile boolean intelBackfillStarted;
+
+    /**
+     * 存量回填（设计 §6 的补跑）：serve() 进入监听后启动。每一分钟
+     * 扫一批（≤200）尚无 analysis_state(exif) 行的文件投进分析
+     * 队列，备份会话进行中让行；扫空即退。副本不在盘上的直接落
+     * failed，避免同一批每分钟重扫。顺序按 backed_at 倒序（新
+     * 照片先分析完，用户最常看的部分先受益）。
+     */
+    void startIntelBackfill() {
+        if (intelBackfillStarted) return;
+        intelBackfillStarted = true;
+        Thread t = new Thread(() -> {
+            long submittedTotal = 0;
+            while (!Thread.currentThread().isInterrupted()) {
+                try {
+                    Thread.sleep(60_000);
+                } catch (InterruptedException ie) {
+                    return;
+                }
+                try {
+                    if (store == null) continue;
+                    if (!activeBackupDirs.isEmpty()) continue; // 会话进行中让行
+                    List<FileRow> batch = store.listFilesMissingIntel(200);
+                    if (batch.isEmpty()) {
+                        // 二期补跑：exif 扫空后接着补 OCR——exif 已 done
+                        // 但尚无 ocr 状态行的图片（口径见
+                        // listFilesMissingOcr），纪律与 exif 批一致。
+                        List<FileRow> ocrBatch = store.listFilesMissingOcr(200);
+                        if (ocrBatch.isEmpty()) {
+                            // 三期补跑：OCR 扫空后再补人脸——exif 已 done
+                            // 但尚无 face 状态行的图片（口径见
+                            // listFilesMissingFace），纪律一致；投递时
+                            // runFaceStage 只跑人脸阶段。
+                            List<FileRow> faceBatch = store.listFilesMissingFace(200);
+                            if (faceBatch.isEmpty()) {
+                                if (submittedTotal > 0) {
+                                    log("photo intel backfill complete: " + submittedTotal + " files submitted");
+                                }
+                                return;
+                            }
+                            int faceSubmitted = 0;
+                            for (FileRow row : faceBatch) {
+                                Path stored = storedPathFor(row);
+                                if (stored == null) {
+                                    store.setAnalysisState(row.id, PhotoIntel.STAGE_FACE,
+                                            PhotoIntel.FAILED, "stored file missing");
+                                    continue;
+                                }
+                                try {
+                                    intelExecutor.execute(() -> runFaceStage(row, stored));
+                                    faceSubmitted++;
+                                } catch (RejectedExecutionException full) {
+                                    break; // 队列满：剩余的下一分钟再扫
+                                }
+                            }
+                            submittedTotal += faceSubmitted;
+                            log("photo intel backfill (face): submitted " + faceSubmitted
+                                    + ", remaining " + store.countFilesMissingFace());
+                            continue;
+                        }
+                        int ocrSubmitted = 0;
+                        for (FileRow row : ocrBatch) {
+                            Path stored = storedPathFor(row);
+                            if (stored == null) {
+                                store.setAnalysisState(row.id, PhotoIntel.STAGE_OCR,
+                                        PhotoIntel.FAILED, "stored file missing");
+                                continue;
+                            }
+                            try {
+                                intelExecutor.execute(() -> runOcrStage(row, stored));
+                                ocrSubmitted++;
+                            } catch (RejectedExecutionException full) {
+                                break; // 队列满：剩余的下一分钟再扫
+                            }
+                        }
+                        submittedTotal += ocrSubmitted;
+                        log("photo intel backfill (ocr): submitted " + ocrSubmitted
+                                + ", remaining " + store.countFilesMissingOcr());
+                        continue;
+                    }
+                    int submitted = 0;
+                    for (FileRow row : batch) {
+                        Path stored = storedPathFor(row);
+                        if (stored == null) {
+                            store.setAnalysisState(row.id, PhotoIntel.STAGE_EXIF,
+                                    PhotoIntel.FAILED, "stored file missing");
+                            continue;
+                        }
+                        try {
+                            intelExecutor.execute(() -> runIntelAnalysis(row, stored));
+                            submitted++;
+                        } catch (RejectedExecutionException full) {
+                            break; // 队列满：剩余的下一分钟再扫
+                        }
+                    }
+                    submittedTotal += submitted;
+                    log("photo intel backfill: submitted " + submitted
+                            + ", remaining " + store.countFilesMissingIntel());
+                } catch (Exception ex) {
+                    log("photo intel backfill error: " + ex);
+                }
+            }
+        }, "nb-intel-backfill");
+        t.setDaemon(true);
+        t.start();
     }
 
     /** The signed completion receipt document (exact string that gets signed). */
@@ -1399,15 +1996,15 @@ public class BackupReceiver {
                     long avail = Math.max(0, Files.size(file) - Math.max(0, offset));
                     int n = (int) Math.min(len, avail);
                     byte[] buf = new byte[n];
-                    try (InputStream fis = Files.newInputStream(file)) {
-                        skipFully(fis, Math.max(0, offset));
-                        int got = 0;
-                        while (got < n) {
-                            int r = fis.read(buf, got, n - got);
-                            if (r == -1) break;
-                            got += r;
+                    try (FileChannel ch = FileChannel.open(file, StandardOpenOption.READ)) {
+                        // 一次定位（走查 #17）：在线播放 seek 时不再从
+                        // 文件头一路 skip 到 offset。
+                        ch.position(Math.max(0, offset));
+                        ByteBuffer bb = ByteBuffer.wrap(buf);
+                        while (bb.hasRemaining()) {
+                            if (ch.read(bb) == -1) break;
                         }
-                        if (got < n) buf = Arrays.copyOf(buf, got);
+                        if (bb.position() < n) buf = Arrays.copyOf(buf, bb.position());
                     }
                     Wire.writeLine(out, "{\"ok\":true,\"path\":\"" + MiniJson.esc(path)
                             + "\",\"offset\":" + offset + ",\"len\":" + buf.length
@@ -1426,6 +2023,163 @@ public class BackupReceiver {
                     }
                     Wire.writeLine(out, "{\"ok\":true,\"thumb\":"
                             + (b64 == null ? "null" : "\"" + b64 + "\"") + "}");
+                    break;
+                }
+                case "INTEL": {
+                    // 照片智能一期（设计 §5.2）：单文件拍摄元数据摘要。
+                    // 定位与取数复用控制 API /records/{id}/intel 的同一条
+                    // Store 读路径——findFile 按会话 (user, device, path)
+                    // 定位 files 行（与 READ/THUMB 同口径），getPhotoMetaRo
+                    // 按 file_id 取 photo_meta，不另写 SQL。
+                    // 无行 / 无 meta / 文件不属于本会话用户，一律回
+                    // no_meta：不区分「不存在」与「不属于你」，不泄露。
+                    // 异常只回错误行，不断会话。
+                    String path = MiniJson.str(line, "path");
+                    String resp;
+                    try {
+                        FileRow row = path == null ? null
+                                : store.findFile(auth.userId, auth.deviceId, path);
+                        PhotoMeta pm = row == null ? null : store.getPhotoMetaRo(row.id);
+                        if (pm == null) {
+                            resp = "{\"ok\":false,\"error\":\"no_meta\"}";
+                        } else {
+                            StringBuilder b = new StringBuilder("{\"ok\":true");
+                            b.append(",\"taken_at\":")
+                             .append(pm.takenAt == null ? "null" : String.valueOf(pm.takenAt));
+                            b.append(",\"lat\":")
+                             .append(pm.lat == null ? "null" : pm.lat.toString());
+                            b.append(",\"lon\":")
+                             .append(pm.lon == null ? "null" : pm.lon.toString());
+                            b.append(",\"city\":");
+                            if (pm.city == null) b.append("null");
+                            else b.append('\"').append(MiniJson.esc(pm.city)).append('\"');
+                            b.append(",\"camera\":");
+                            if (pm.camera == null) b.append("null");
+                            else b.append('\"').append(MiniJson.esc(pm.camera)).append('\"');
+                            resp = b.append('}').toString();
+                        }
+                    } catch (Exception ex) {
+                        resp = "{\"ok\":false,\"error\":\"internal error\"}";
+                    }
+                    Wire.writeLine(out, resp);
+                    break;
+                }
+                case "PERSONS": {
+                    // 照片智能三期：人物列表（精简版）。作用域与 LIST
+                    // 完全同一口径——按会话 (user, device) 取数：只统计
+                    // 本设备文件上的人脸，封面也取作用域内 det_score
+                    // 最高的脸，保证 cover_path 手机能经 THUMB 取到
+                    // （人物实体本身是账号级的，跨设备聚合走控制 API）。
+                    // cover_bbox 是 faces.bbox 原样 JSON（原图坐标），
+                    // cover_width/height 给手机换算裁切比例用。异常只
+                    // 回错误行，不断会话（与 INTEL 同纪律）。
+                    String resp;
+                    try {
+                        List<PersonRow> persons = store.listPersonsRo(
+                                auth.userId, auth.deviceId);
+                        StringBuilder b = new StringBuilder("{\"ok\":true,\"persons\":[");
+                        boolean firstP = true;
+                        for (PersonRow p : persons) {
+                            if (!firstP) b.append(',');
+                            firstP = false;
+                            b.append("{\"id\":").append(p.id).append(",\"name\":");
+                            if (p.name == null) b.append("null");
+                            else b.append('\"').append(MiniJson.esc(p.name)).append('\"');
+                            b.append(",\"count\":").append(p.count);
+                            b.append(",\"cover_path\":");
+                            if (p.coverPath == null) b.append("null");
+                            else b.append('\"').append(MiniJson.esc(p.coverPath)).append('\"');
+                            b.append(",\"cover_bbox\":")
+                             .append(p.coverBbox == null ? "null" : p.coverBbox);
+                            b.append(",\"cover_width\":")
+                             .append(p.coverWidth == null ? "null"
+                                     : String.valueOf(p.coverWidth));
+                            b.append(",\"cover_height\":")
+                             .append(p.coverHeight == null ? "null"
+                                     : String.valueOf(p.coverHeight));
+                            b.append('}');
+                        }
+                        resp = b.append("]}").toString();
+                    } catch (Exception ex) {
+                        resp = "{\"ok\":false,\"error\":\"internal error\"}";
+                    }
+                    Wire.writeLine(out, resp);
+                    break;
+                }
+                case "PERSON_PHOTOS": {
+                    // 三期：某人物在本 (user, device) 作用域内的照片
+                    // 路径列表（与 PERSONS 同口径），备份时间倒序。
+                    String resp;
+                    long pid = MiniJson.num(line, "person_id", -1);
+                    if (pid < 0) {
+                        resp = "{\"ok\":false,\"error\":\"missing person_id\"}";
+                    } else {
+                        try {
+                            List<String> paths = store.listPersonPathsFs(
+                                    auth.userId, auth.deviceId, pid);
+                            StringBuilder b = new StringBuilder("{\"ok\":true,\"paths\":[");
+                            boolean firstP = true;
+                            for (String p : paths) {
+                                if (!firstP) b.append(',');
+                                firstP = false;
+                                b.append('\"').append(MiniJson.esc(p)).append('\"');
+                            }
+                            resp = b.append("]}").toString();
+                        } catch (Exception ex) {
+                            resp = "{\"ok\":false,\"error\":\"internal error\"}";
+                        }
+                    }
+                    Wire.writeLine(out, resp);
+                    break;
+                }
+                case "SEARCH": {
+                    // 手机搜电脑记录：文字（文件名 ∪ 图中文字）、类型、
+                    // 地点（城市精确 / 有定位 / 无定位）筛选；作用域与
+                    // LIST/PERSONS 同为会话 (user, device)。检索复用
+                    // Store 内 /gallery/search 同一套文字检索（device
+                    // 作用域变体），见 Store.searchFilesFsRo。异常只回
+                    // 错误行，不断会话（与 INTEL/PERSONS 同纪律）。
+                    String resp;
+                    try {
+                        String q = MiniJson.str(line, "q");
+                        String kind = MiniJson.str(line, "kind");
+                        String city = MiniJson.str(line, "city");
+                        int loc = (int) MiniJson.num(line, "loc", 0);
+                        int limit = (int) MiniJson.num(line, "limit", 50);
+                        limit = Math.max(1, Math.min(limit, 200));
+                        Store.FsSearchResult r = store.searchFilesFsRo(
+                                auth.userId, auth.deviceId, q, kind, city, loc, limit);
+                        StringBuilder b = new StringBuilder("{\"ok\":true,\"total\":")
+                                .append(r.total).append(",\"results\":[");
+                        boolean firstH = true;
+                        for (Store.FsSearchHit h : r.hits) {
+                            if (!firstH) b.append(',');
+                            firstH = false;
+                            b.append("{\"path\":\"").append(MiniJson.esc(h.relPath))
+                             .append("\",\"kind\":\"").append(MiniJson.esc(h.kind))
+                             .append("\",\"taken_at\":")
+                             .append(h.takenAt == null ? "null" : String.valueOf(h.takenAt))
+                             .append(",\"city\":");
+                            if (h.city == null) b.append("null");
+                            else b.append('\"').append(MiniJson.esc(h.city)).append('\"');
+                            b.append(",\"snippet\":");
+                            if (h.snippet == null) b.append("null");
+                            else b.append('\"').append(MiniJson.esc(h.snippet)).append('\"');
+                            b.append('}');
+                        }
+                        b.append("],\"cities\":[");
+                        boolean firstC = true;
+                        for (Store.FsCityCount cc : r.cities) {
+                            if (!firstC) b.append(',');
+                            firstC = false;
+                            b.append("{\"city\":\"").append(MiniJson.esc(cc.city))
+                             .append("\",\"count\":").append(cc.count).append('}');
+                        }
+                        resp = b.append("]}").toString();
+                    } catch (Exception ex) {
+                        resp = "{\"ok\":false,\"error\":\"internal error\"}";
+                    }
+                    Wire.writeLine(out, resp);
                     break;
                 }
                 default:
@@ -1458,9 +2212,13 @@ public class BackupReceiver {
                     || ext.equals("gif") || ext.equals("bmp")) {
                 ok = thumbViaImageIO(stored, tmp);
             } else if (ext.equals("heic") || ext.equals("heif")) {
-                if (convertPresent) {
-                    ok = runTool(Arrays.asList("convert", stored + "[0]",
-                            "-auto-orient", "-resize", THUMB_EDGE + "x" + THUMB_EDGE + ">",
+                // HEIC 静帧走 ffmpeg 原生 HEVC 解码（8.0.1 已实测可直接解
+                // hvc1 出 320px JPEG）；三平台统一用随包捆绑的 ffmpeg，
+                // 不再依赖目标机装 ImageMagick。失败回退图标，与其它
+                // 分支的失败语义一致。
+                if (ffmpegPresent) {
+                    ok = runTool(Arrays.asList("ffmpeg", "-y", "-i", stored.toString(),
+                            "-frames:v", "1", "-vf", "scale=" + THUMB_EDGE + ":-1",
                             tmp.toString()), 60);
                 }
             } else if (ext.equals("mp4") || ext.equals("mov") || ext.equals("mkv")
@@ -1525,6 +2283,13 @@ public class BackupReceiver {
     // ------------------------------------------------------------------ shared helpers
 
     void promote(Entry e) throws IOException {
+        // 落盘保证（走查 #3）：回执是手机删原件的门禁凭证，签发前文件必须
+        // 真正落盘、不能只活在页缓存里。promote 前把 .part 的内容+元数据
+        // force 刷盘，改名并还原 mtime 后再把所在目录项 force 一次——
+        // 断电/崩溃后已签回执的文件依然完整在盘。全仓仅此一处 fsync。
+        try (FileChannel ch = FileChannel.open(e.part, StandardOpenOption.WRITE)) {
+            ch.force(true);
+        }
         try {
             Files.move(e.part, e.dest, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
         } catch (AtomicMoveNotSupportedException ex) {
@@ -1533,16 +2298,47 @@ public class BackupReceiver {
         if (e.mtime > 0) {
             Files.setLastModifiedTime(e.dest, java.nio.file.attribute.FileTime.fromMillis(e.mtime));
         }
+        Path dir = e.dest.toAbsolutePath().getParent();
+        if (dir != null) {
+            try (FileChannel dch = FileChannel.open(dir, StandardOpenOption.READ)) {
+                dch.force(true);
+            } catch (Exception ignore) {
+                // 个别文件系统不允许 force 目录：文件本体已 force，
+                // 目录项刷盘尽力而为即可。
+            }
+        }
     }
 
     static void copyN(InputStream in, OutputStream out, long n) throws IOException {
+        copyN(in, out, n, null);
+    }
+
+    /** Same as copyN but reports progress every PROGRESS_STEP bytes via the callback. */
+    static final long PROGRESS_STEP = 256L * 1024;
+    static void copyN(InputStream in, OutputStream out, long n,
+                      java.util.function.LongConsumer onProgress) throws IOException {
+        copyN(in, out, n, onProgress, null);
+    }
+
+    /** copyN 进阶版：字节流经时同步喂给 digest（接收端边收边算用）。 */
+    static void copyN(InputStream in, OutputStream out, long n,
+                      java.util.function.LongConsumer onProgress,
+                      MessageDigest digest) throws IOException {
         byte[] buf = new byte[64 * 1024];
-        long left = n;
+        long left = n, done = 0, nextReport = PROGRESS_STEP;
         while (left > 0) {
             int r = in.read(buf, 0, (int) Math.min(buf.length, left));
             if (r == -1) throw new EOFException("stream ended with " + left + " bytes missing");
             out.write(buf, 0, r);
+            if (digest != null) digest.update(buf, 0, r);
             left -= r;
+            done += r;
+            if (onProgress != null) {
+                while (done >= nextReport) {
+                    onProgress.accept(done);
+                    nextReport += PROGRESS_STEP;
+                }
+            }
         }
     }
 
@@ -1649,6 +2445,41 @@ public class BackupReceiver {
         long mtime;
     }
 
+    /** 照片智能一期结果行（photo_meta 表；字段语义见 PhotoIntel）。 */
+    static final class PhotoMeta {
+        long fileId;
+        Long takenAt;
+        Double lat, lon;
+        String city, camera;
+        Integer width, height, orientation;
+    }
+
+    /** 三期：一行人脸（faces 表的写入载体）。 */
+    static final class FaceInsert {
+        long personId;
+        String bbox;
+        double detScore;
+        byte[] embedding;
+    }
+
+    /**
+     * 三期：人物聚合行（列表接口的形状）。cover* 来自封面脸：
+     * 账号口径取 persons.cover_face_id 指向的脸，fs 口径取作用域
+     * 内 det_score 最高的脸（见 Store.personsList）。count 是该
+     * 人物在作用域内的脸数（设计 §5 示例口径）。
+     */
+    static final class PersonRow {
+        long id;
+        String name;
+        int hidden;
+        int count;
+        Long coverFaceId;
+        Long coverFileId;
+        String coverPath;
+        String coverBbox;
+        Integer coverWidth, coverHeight;
+    }
+
     // ------------------------------------------------------------------ SQLite store
 
     /**
@@ -1661,13 +2492,28 @@ public class BackupReceiver {
      * monitor is what makes sharing this one safe. WAL + busy_timeout
      * additionally cover short-lived EXTERNAL processes (--seed, --verify,
      * --devices/--approve CLI runs) opening the same file while the
-     * server is up. Rules for future code: never touch {@code db} outside
-     * a synchronized Store method; never open a second in-process
-     * connection; keep statements short (the monitor is held for the
-     * duration of each call — no network or disk I/O inside Store).
+     * server is up.
+     *
+     * Read separation (走查 #6): the control API's read-only queries
+     * (the ...Ro methods: /status storage, /devices, /sessions,
+     * /records) run on a SECOND, read-only connection guarded by its
+     * own lock. WAL gives it snapshot reads that neither block nor are
+     * blocked by the writer, so the desktop UI stays responsive while
+     * a backup is ingesting. The read-only connection never writes; if
+     * it cannot be opened (exotic filesystem), the ...Ro methods fall
+     * back to the monitored write connection. Rules for future code:
+     * never touch {@code db} outside a synchronized Store method; never
+     * touch {@code roDb} outside {@code roLock}; keep statements short
+     * (a lock is held for the duration of each call — no network or
+     * disk I/O inside Store).
      */
     static final class Store {
         private final Connection db;
+        /** WAL 只读连接（控制 API 只读查询专用）；打开失败为 null，...Ro 方法回退主连接。 */
+        private final Connection roDb;
+        private final Object roLock = new Object();
+        /** photo_text 的 FTS5 索引是否建成（构造时建虚表实测，失败为 false，搜索回退 LIKE）。 */
+        private boolean photoTextFts;
 
         Store(Path file) throws Exception {
             Class.forName("org.sqlite.JDBC");
@@ -1714,13 +2560,96 @@ public class BackupReceiver {
                         + "bytes INTEGER NOT NULL, result TEXT NOT NULL)");
                 st.execute("CREATE TABLE IF NOT EXISTS meta ("
                         + "k TEXT PRIMARY KEY, v TEXT)");
+                // 照片智能一期（设计 §2）：不动 files 主表，新表以
+                // file_id 关联。photo_meta 存 EXIF 提取结果（city 是
+                // 离线就近匹配的市级标签）；analysis_state 记每阶段
+                // 状态，本轮只用 stage='exif'。
+                st.execute("CREATE TABLE IF NOT EXISTS photo_meta ("
+                        + "file_id INTEGER PRIMARY KEY, taken_at INTEGER, "
+                        + "lat REAL, lon REAL, city TEXT, camera TEXT, "
+                        + "width INTEGER, height INTEGER, orientation INTEGER)");
+                st.execute("CREATE TABLE IF NOT EXISTS analysis_state ("
+                        + "file_id INTEGER NOT NULL, stage TEXT NOT NULL, "
+                        + "status TEXT NOT NULL, error TEXT, "
+                        + "updated_at INTEGER NOT NULL, "
+                        + "PRIMARY KEY (file_id, stage))");
+                // 照片智能二期（设计 §2）：图中文字全文 + FTS5 索引。
+                // photo_text_fts 是外部内容表（content=photo_text、
+                // content_rowid=file_id），三条触发器负责与 photo_text
+                // 同步增删改；tokenize=trigram 让中文子串可查
+                // （unicode61 会把整段中文当一个 token，按词搜不到）。
+                // 建虚表失败（个别平台 SQLite 未编入 FTS5）不致命：
+                // photoTextFts=false，搜索回退 LIKE（见 searchPhotoText）。
+                st.execute("CREATE TABLE IF NOT EXISTS photo_text ("
+                        + "file_id INTEGER PRIMARY KEY, text TEXT, "
+                        + "blocks TEXT, updated_at INTEGER NOT NULL)");
+                try {
+                    st.execute("CREATE VIRTUAL TABLE IF NOT EXISTS photo_text_fts "
+                            + "USING fts5(text, content='photo_text', "
+                            + "content_rowid='file_id', tokenize='trigram')");
+                    st.execute("CREATE TRIGGER IF NOT EXISTS photo_text_ai "
+                            + "AFTER INSERT ON photo_text BEGIN "
+                            + "INSERT INTO photo_text_fts(rowid, text) "
+                            + "VALUES (new.file_id, new.text); END");
+                    st.execute("CREATE TRIGGER IF NOT EXISTS photo_text_ad "
+                            + "AFTER DELETE ON photo_text BEGIN "
+                            + "INSERT INTO photo_text_fts(photo_text_fts, rowid, text) "
+                            + "VALUES ('delete', old.file_id, old.text); END");
+                    st.execute("CREATE TRIGGER IF NOT EXISTS photo_text_au "
+                            + "AFTER UPDATE ON photo_text BEGIN "
+                            + "INSERT INTO photo_text_fts(photo_text_fts, rowid, text) "
+                            + "VALUES ('delete', old.file_id, old.text); "
+                            + "INSERT INTO photo_text_fts(rowid, text) "
+                            + "VALUES (new.file_id, new.text); END");
+                    photoTextFts = true;
+                } catch (SQLException ftsFail) {
+                    photoTextFts = false;
+                    log("photo text: FTS5 unavailable, search falls back to LIKE: "
+                            + ftsFail.getMessage());
+                }
+                // ---- 照片智能三期：人脸与人物（docs/photo-intelligence-
+                // design.md §2）。embedding 是 512×float32 的 BLOB，
+                // 只存 PC 本地记录库、绝不经任何接口下发；bbox 是
+                // 转正后原图坐标的 JSON {x,y,w,h}（像素）。
+                st.execute("CREATE TABLE IF NOT EXISTS faces (id INTEGER PRIMARY KEY, "
+                        + "file_id INTEGER, person_id INTEGER, bbox TEXT, "
+                        + "det_score REAL, embedding BLOB, created_at INTEGER)");
+                st.execute("CREATE INDEX IF NOT EXISTS idx_faces_file ON faces(file_id)");
+                st.execute("CREATE INDEX IF NOT EXISTS idx_faces_person "
+                        + "ON faces(person_id)");
+                st.execute("CREATE TABLE IF NOT EXISTS persons (id INTEGER PRIMARY KEY, "
+                        + "name TEXT, cover_face_id INTEGER, "
+                        + "hidden INTEGER DEFAULT 0, created_at INTEGER)");
             }
+            // 只读连接在建表后打开（只读模式要求库文件已存在）；打开
+            // 失败不致命，...Ro 只读方法会回退到主连接（监视器方案）。
+            Connection ro = null;
+            try {
+                org.sqlite.SQLiteConfig cfg = new org.sqlite.SQLiteConfig();
+                cfg.setReadOnly(true);
+                cfg.setBusyTimeout(5000);
+                ro = DriverManager.getConnection(
+                        "jdbc:sqlite:" + file.toAbsolutePath(), cfg.toProperties());
+            } catch (Exception ignore) {
+                ro = null;
+            }
+            roDb = ro;
         }
 
         // ---- M4c account-mode sync support ----
 
         synchronized String getMeta(String k) throws SQLException {
-            try (PreparedStatement q = db.prepareStatement("SELECT v FROM meta WHERE k = ?")) {
+            return getMeta(db, k);
+        }
+
+        /** 只读连接版（控制 API 专用，见类注释的读分离说明）。 */
+        String getMetaRo(String k) throws SQLException {
+            if (roDb == null) return getMeta(k);
+            synchronized (roLock) { return getMeta(roDb, k); }
+        }
+
+        private String getMeta(Connection c, String k) throws SQLException {
+            try (PreparedStatement q = c.prepareStatement("SELECT v FROM meta WHERE k = ?")) {
                 q.setString(1, k);
                 try (ResultSet rs = q.executeQuery()) {
                     return rs.next() ? rs.getString(1) : null;
@@ -1793,8 +2722,18 @@ public class BackupReceiver {
         }
 
         synchronized List<DeviceRow> listDevices(String userId) throws SQLException {
+            return listDevices(db, userId);
+        }
+
+        /** 只读连接版（控制 API 专用，见类注释的读分离说明）。 */
+        List<DeviceRow> listDevicesRo(String userId) throws SQLException {
+            if (roDb == null) return listDevices(userId);
+            synchronized (roLock) { return listDevices(roDb, userId); }
+        }
+
+        private List<DeviceRow> listDevices(Connection c, String userId) throws SQLException {
             List<DeviceRow> out = new ArrayList<>();
-            try (PreparedStatement q = db.prepareStatement(
+            try (PreparedStatement q = c.prepareStatement(
                     "SELECT * FROM devices WHERE user_id = ? ORDER BY id")) {
                 q.setString(1, userId);
                 try (ResultSet rs = q.executeQuery()) {
@@ -1866,13 +2805,53 @@ public class BackupReceiver {
 
         /** License expiry (epoch millis), or -1 when the user has no license row. */
         synchronized long licenseExpiresAt(String userId) throws SQLException {
-            try (PreparedStatement q = db.prepareStatement(
+            return licenseExpiresAt(db, userId);
+        }
+
+        /** 只读连接版（控制 API 专用，见类注释的读分离说明）。 */
+        long licenseExpiresAtRo(String userId) throws SQLException {
+            if (roDb == null) return licenseExpiresAt(userId);
+            synchronized (roLock) { return licenseExpiresAt(roDb, userId); }
+        }
+
+        private long licenseExpiresAt(Connection c, String userId) throws SQLException {
+            try (PreparedStatement q = c.prepareStatement(
                     "SELECT expires_at FROM licenses WHERE user_id = ?")) {
                 q.setString(1, userId);
                 try (ResultSet rs = q.executeQuery()) {
                     return rs.next() ? rs.getLong(1) : -1;
                 }
             }
+        }
+
+        /**
+         * 按 rel_path 批量取文件行（走查 #6）：清单决策阶段一轮内预取，
+         * 避免逐文件 findFile 的监视器往返。每 500 个路径一条 IN 查询。
+         */
+        synchronized Map<String, FileRow> findFiles(String userId, String deviceId,
+                                                    Collection<String> relPaths)
+                throws SQLException {
+            Map<String, FileRow> out = new HashMap<>();
+            List<String> paths = new ArrayList<>(relPaths);
+            for (int from = 0; from < paths.size(); from += 500) {
+                List<String> chunk = paths.subList(from, Math.min(from + 500, paths.size()));
+                StringBuilder sql = new StringBuilder(
+                        "SELECT * FROM files WHERE user_id = ? AND device_id = ? AND rel_path IN (");
+                for (int i = 0; i < chunk.size(); i++) sql.append(i == 0 ? "?" : ", ?");
+                sql.append(')');
+                try (PreparedStatement q = db.prepareStatement(sql.toString())) {
+                    q.setString(1, userId);
+                    q.setString(2, deviceId);
+                    for (int i = 0; i < chunk.size(); i++) q.setString(3 + i, chunk.get(i));
+                    try (ResultSet rs = q.executeQuery()) {
+                        while (rs.next()) {
+                            FileRow row = toFileRow(rs);
+                            out.put(row.relPath, row);
+                        }
+                    }
+                }
+            }
+            return out;
         }
 
         synchronized FileRow findFile(String userId, String deviceId, String relPath) throws SQLException {
@@ -1932,6 +2911,19 @@ public class BackupReceiver {
             }
         }
 
+        /** 回填缩略图文件名（异步生成完成后调用，见 recordVerified）。 */
+        synchronized void updateFileThumb(String userId, String deviceId, String relPath,
+                                          String thumb) throws SQLException {
+            try (PreparedStatement q = db.prepareStatement(
+                    "UPDATE files SET thumb = ? WHERE user_id = ? AND device_id = ? AND rel_path = ?")) {
+                q.setString(1, thumb);
+                q.setString(2, userId);
+                q.setString(3, deviceId);
+                q.setString(4, relPath);
+                q.executeUpdate();
+            }
+        }
+
         /** Stream-hash cross-check failure: keep the row (and its receiver
          *  hash) but flag the stored copy as untrusted. */
         synchronized void markFileBad(String userId, String deviceId, String relPath)
@@ -1969,8 +2961,18 @@ public class BackupReceiver {
 
         /** Recent sessions, newest first (PC UI session log view). */
         synchronized List<String[]> listSessions(int limit) throws SQLException {
+            return listSessions(db, limit);
+        }
+
+        /** 只读连接版（控制 API 专用，见类注释的读分离说明）。 */
+        List<String[]> listSessionsRo(int limit) throws SQLException {
+            if (roDb == null) return listSessions(limit);
+            synchronized (roLock) { return listSessions(roDb, limit); }
+        }
+
+        private List<String[]> listSessions(Connection c, int limit) throws SQLException {
             List<String[]> out = new ArrayList<>();
-            try (PreparedStatement q = db.prepareStatement(
+            try (PreparedStatement q = c.prepareStatement(
                     "SELECT ts, device_id, files_ok, bytes, result FROM sessions"
                             + " ORDER BY rowid DESC LIMIT ?")) {
                 q.setInt(1, limit);
@@ -1989,8 +2991,20 @@ public class BackupReceiver {
         /** One page of a user's files, newest backup first (control API GET /records). */
         synchronized List<FileRow> listFilesPage(String userId, int limit, int offset)
                 throws SQLException {
+            return listFilesPage(db, userId, limit, offset);
+        }
+
+        /** 只读连接版（控制 API 专用，见类注释的读分离说明）。 */
+        List<FileRow> listFilesPageRo(String userId, int limit, int offset)
+                throws SQLException {
+            if (roDb == null) return listFilesPage(userId, limit, offset);
+            synchronized (roLock) { return listFilesPage(roDb, userId, limit, offset); }
+        }
+
+        private List<FileRow> listFilesPage(Connection c, String userId, int limit, int offset)
+                throws SQLException {
             List<FileRow> out = new ArrayList<>();
-            try (PreparedStatement q = db.prepareStatement(
+            try (PreparedStatement q = c.prepareStatement(
                     "SELECT * FROM files WHERE user_id = ? "
                             + "ORDER BY backed_at DESC, id DESC LIMIT ? OFFSET ?")) {
                 q.setString(1, userId);
@@ -2004,7 +3018,17 @@ public class BackupReceiver {
         }
 
         synchronized int countFiles(String userId) throws SQLException {
-            try (PreparedStatement q = db.prepareStatement(
+            return countFiles(db, userId);
+        }
+
+        /** 只读连接版（控制 API 专用，见类注释的读分离说明）。 */
+        int countFilesRo(String userId) throws SQLException {
+            if (roDb == null) return countFiles(userId);
+            synchronized (roLock) { return countFiles(roDb, userId); }
+        }
+
+        private int countFiles(Connection c, String userId) throws SQLException {
+            try (PreparedStatement q = c.prepareStatement(
                     "SELECT COUNT(*) FROM files WHERE user_id = ?")) {
                 q.setString(1, userId);
                 try (ResultSet rs = q.executeQuery()) {
@@ -2014,7 +3038,17 @@ public class BackupReceiver {
         }
 
         synchronized FileRow findFileById(long id) throws SQLException {
-            try (PreparedStatement q = db.prepareStatement(
+            return findFileById(db, id);
+        }
+
+        /** 只读连接版（控制 API 专用，见类注释的读分离说明）。 */
+        FileRow findFileByIdRo(long id) throws SQLException {
+            if (roDb == null) return findFileById(id);
+            synchronized (roLock) { return findFileById(roDb, id); }
+        }
+
+        private FileRow findFileById(Connection c, long id) throws SQLException {
+            try (PreparedStatement q = c.prepareStatement(
                     "SELECT * FROM files WHERE id = ?")) {
                 q.setLong(1, id);
                 try (ResultSet rs = q.executeQuery()) {
@@ -2025,7 +3059,17 @@ public class BackupReceiver {
 
         /** Total stored bytes for one user (PC UI quota display). */
         synchronized long filesBytesTotal(String userId) throws SQLException {
-            try (PreparedStatement q = db.prepareStatement(
+            return filesBytesTotal(db, userId);
+        }
+
+        /** 只读连接版（控制 API 专用，见类注释的读分离说明）。 */
+        long filesBytesTotalRo(String userId) throws SQLException {
+            if (roDb == null) return filesBytesTotal(userId);
+            synchronized (roLock) { return filesBytesTotal(roDb, userId); }
+        }
+
+        private long filesBytesTotal(Connection c, String userId) throws SQLException {
+            try (PreparedStatement q = c.prepareStatement(
                     "SELECT COALESCE(SUM(size), 0) FROM files WHERE user_id = ?")) {
                 q.setString(1, userId);
                 try (ResultSet rs = q.executeQuery()) {
@@ -2048,1660 +3092,873 @@ public class BackupReceiver {
             f.mtime = rs.getLong("mtime");
             return f;
         }
-    }
-}
 
-/**
- * AccountLink — the receiver's client for the M4b account service (M4c).
- *
- * Bootstrap is the only password moment: {@link #loginFlow} logs in with the
- * account credentials, registers (or reuses) this PC as a pc device — sending
- * the receipt-signing public key — and persists everything later steps need
- * into &lt;dataDir&gt;/account.json (mode 600): user id, PC device id + token,
- * refresh token, and the mesh provisioning (per-user network name/secret +
- * public node). Registration is approval (login-is-network, 2026-10-31);
- * the historical self-approve call in loginFlow is a legacy no-op.
- * (QR login — the phone approving a ticket that makes the service register
- * this PC — lands on the same device row and account.json shape.)
- *
- * After bootstrap everything runs on the PC device token: device list,
- * license, provisioning, and the (now no-op) approve call.
- * {@link #syncOnce} merges the service view into the receiver's local SQLite:
- * approved/revoked flags and the license land in the same tables the M4a
- * standalone mode uses, so HELLO validation is identical afterwards. Token
- * hashes are NOT synced (the API never exposes stored hashes); a device's
- * hash is learned by BackupReceiver.authenticateAccount after a successful
- * online /api/license/validate.
- */
-final class AccountLink {
+        // ---- 照片智能一期（photo_meta / analysis_state） ----
 
-    static final String DEFAULT_PC_IP = "10.99.0.2";
-
-    static final class State {
-        String server, account, userId, pcDeviceId, pcDeviceToken, refreshToken;
-        String networkName, networkSecret, publicNode, pcIp;
-        transient Path dataDir;
-
-        Path file() { return dataDir.resolve("account.json"); }
-
-        void save() throws IOException {
-            String json = "{"
-                    + "\"server\":\"" + MiniJson.esc(server)
-                    + "\",\"account\":\"" + MiniJson.esc(account)
-                    + "\",\"user_id\":\"" + MiniJson.esc(userId)
-                    + "\",\"pc_device_id\":\"" + MiniJson.esc(pcDeviceId)
-                    + "\",\"pc_device_token\":\"" + MiniJson.esc(pcDeviceToken)
-                    + "\",\"refresh_token\":\"" + MiniJson.esc(refreshToken == null ? "" : refreshToken)
-                    + "\",\"network_name\":\"" + MiniJson.esc(networkName)
-                    + "\",\"network_secret\":\"" + MiniJson.esc(networkSecret)
-                    + "\",\"public_node\":\"" + MiniJson.esc(publicNode)
-                    + "\",\"pc_ip\":\"" + MiniJson.esc(pcIp)
-                    + "\"}";
-            Files.createDirectories(dataDir);
-            Files.writeString(file(), json, StandardCharsets.UTF_8);
-            try {
-                Files.setPosixFilePermissions(file(), PosixFilePermissions.fromString("rw-------"));
-            } catch (Exception ignore) { /* non-POSIX fs */ }
-        }
-    }
-
-    static State load(Path dataDir) {
-        Path f = dataDir.resolve("account.json");
-        if (!Files.isRegularFile(f)) return null;
-        try {
-            String json = Files.readString(f, StandardCharsets.UTF_8);
-            State st = new State();
-            st.dataDir = dataDir;
-            st.server = MiniJson.str(json, "server");
-            st.account = MiniJson.str(json, "account");
-            st.userId = MiniJson.str(json, "user_id");
-            st.pcDeviceId = MiniJson.str(json, "pc_device_id");
-            st.pcDeviceToken = MiniJson.str(json, "pc_device_token");
-            st.refreshToken = MiniJson.str(json, "refresh_token");
-            st.networkName = MiniJson.str(json, "network_name");
-            st.networkSecret = MiniJson.str(json, "network_secret");
-            st.publicNode = MiniJson.str(json, "public_node");
-            st.pcIp = MiniJson.str(json, "pc_ip");
-            if (st.server == null || st.userId == null || st.pcDeviceToken == null) return null;
-            if (st.pcIp == null) st.pcIp = DEFAULT_PC_IP;
-            st.server = normalize(st.server);
-            return st;
-        } catch (Exception e) {
-            return null;
-        }
-    }
-
-    static String normalize(String server) {
-        String s = server.trim();
-        while (s.endsWith("/")) s = s.substring(0, s.length() - 1);
-        return s;
-    }
-
-    /**
-     * This PC's persistent device identity (design §3.2): a random UUID
-     * minted once into &lt;dataDir&gt;/device-identity.json (mode 600) and
-     * NEVER deleted afterwards — in particular logoutSession removes only
-     * account.json, so identity and session stay separate. Every device
-     * registration (password login, QR ticket) presents this uuid and the
-     * service upserts onto the same device row: re-login keeps the PC's
-     * device number instead of minting a new one and revoking the old.
-     * The identity dies only with the data dir itself (reinstall / wipe).
-     */
-    static String deviceUuid(Path dataDir) throws IOException {
-        Path f = dataDir.resolve("device-identity.json");
-        if (Files.isRegularFile(f)) {
-            try {
-                String uuid = MiniJson.str(Files.readString(f, StandardCharsets.UTF_8),
-                        "device_uuid");
-                if (uuid != null && !uuid.isBlank()) return uuid.trim();
-            } catch (Exception ignore) { /* regenerate below */ }
-        }
-        String uuid = UUID.randomUUID().toString();
-        Files.createDirectories(dataDir);
-        Files.writeString(f, "{\"device_uuid\":\"" + uuid
-                + "\",\"created_at_ms\":" + System.currentTimeMillis() + "}",
-                StandardCharsets.UTF_8);
-        try {
-            Files.setPosixFilePermissions(f, PosixFilePermissions.fromString("rw-------"));
-        } catch (Exception ignore) { /* non-POSIX fs */ }
-        return uuid;
-    }
-
-    // ------------------------------------------------------------- HTTP core
-
-    static final class ApiResult {
-        final int status; final String body;
-        ApiResult(int status, String body) { this.status = status; this.body = body; }
-        boolean ok() { return status >= 200 && status < 300; }
-    }
-
-    private static final HttpClient HTTP = HttpClient.newBuilder()
-            .connectTimeout(Duration.ofSeconds(5))
-            .build();
-
-    static ApiResult http(String method, String url, String bearer, String json)
-            throws IOException, InterruptedException {
-        HttpRequest.Builder b = HttpRequest.newBuilder(URI.create(url))
-                .timeout(Duration.ofSeconds(10))
-                .header("Content-Type", "application/json");
-        if (bearer != null) b.header("Authorization", "Bearer " + bearer);
-        if ("GET".equals(method)) {
-            b.GET();
-        } else {
-            b.method(method, HttpRequest.BodyPublishers.ofString(json == null ? "" : json));
-        }
-        HttpResponse<String> resp = HTTP.send(b.build(),
-                HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8));
-        return new ApiResult(resp.statusCode(), resp.body());
-    }
-
-    static ApiResult http(State st, String method, String path, String bearer, String json)
-            throws IOException, InterruptedException {
-        return http(method, st.server + path, bearer, json);
-    }
-
-    static String requireOk(ApiResult r, String what) throws IOException {
-        if (!r.ok()) throw new IOException(what + " failed: HTTP " + r.status + " " + r.body);
-        return r.body;
-    }
-
-    // ------------------------------------------------------------- API calls
-
-    /** POST /api/auth/login → {access, refresh}. */
-    static String[] login(String server, String account, String password) throws Exception {
-        ApiResult r = http("POST", normalize(server) + "/api/auth/login", null,
-                "{\"account\":\"" + MiniJson.esc(account)
-                        + "\",\"password\":\"" + MiniJson.esc(password) + "\"}");
-        requireOk(r, "login");
-        return new String[]{MiniJson.str(r.body, "access_token"),
-                MiniJson.str(r.body, "refresh_token")};
-    }
-
-    /** Outcome of a session-restore attempt against the stored refresh token. */
-    enum RefreshResult { OK, REJECTED, UNREACHABLE }
-
-    /**
-     * Session persistence (2026-10-31): POST /api/auth/refresh (rotating)
-     * with the state's refresh token — the pair the server issued at login
-     * (access 2 h, refresh 30 days, each refresh mints a fresh 30-day
-     * refresh token, so a client that reaches the service at least once a
-     * month stays signed in indefinitely; no password is ever stored).
-     * OK: st.refreshToken replaced by the rotated one and account.json
-     * re-saved. REJECTED: the server answered 401/403 — the session is dead
-     * (refresh revoked/expired or the user disabled); the caller drops the
-     * saved state and asks for the password again. UNREACHABLE: transport
-     * failure or no refresh token stored — the session may still be fine,
-     * keep the saved state untouched.
-     */
-    static RefreshResult refreshSession(State st) {
-        if (st == null || st.refreshToken == null || st.refreshToken.isEmpty()) {
-            return RefreshResult.UNREACHABLE;
-        }
-        ApiResult r;
-        try {
-            r = http("POST", st.server + "/api/auth/refresh", null,
-                    "{\"refresh_token\":\"" + MiniJson.esc(st.refreshToken) + "\"}");
-        } catch (Exception e) {
-            return RefreshResult.UNREACHABLE;
-        }
-        if (r.status == 401 || r.status == 403) return RefreshResult.REJECTED;
-        if (!r.ok()) return RefreshResult.UNREACHABLE;
-        String next = MiniJson.str(r.body, "refresh_token");
-        if (next == null || next.isEmpty()) return RefreshResult.UNREACHABLE;
-        st.refreshToken = next;
-        try {
-            st.save();
-        } catch (IOException ignore) { /* next launch retries with the old token */ }
-        return RefreshResult.OK;
-    }
-
-    /**
-     * Sign out: best-effort server-side revocation, then wipe the local
-     * state file. /api/auth/logout revokes whatever bearer it is given;
-     * presenting the refresh token kills the stored session (the access
-     * half is short-lived and the PC never keeps one). After this returns,
-     * this PC holds no account credential material until the next login.
-     * The device identity (device-identity.json) is NOT touched: it is
-     * not a credential, and keeping it is what lets the next login return
-     * to the same server device row.
-     */
-    static void logoutSession(State st) {
-        if (st == null) return;
-        if (st.refreshToken != null && !st.refreshToken.isEmpty()) {
-            try {
-                http("POST", st.server + "/api/auth/logout", st.refreshToken, "");
-            } catch (Exception ignore) { /* best effort */ }
-        }
-        try {
-            Files.deleteIfExists(st.file());
-        } catch (Exception ignore) { }
-    }
-
-    /** POST /api/license/validate (no bearer) → {valid, reason, expiresEpochMsOrNull}. */
-    static String[] validate(String server, String deviceId, String token) throws Exception {
-        long idNum;
-        try {
-            idNum = Long.parseLong(deviceId.trim());
-        } catch (NumberFormatException e) {
-            throw new IOException("device_id is not numeric: " + deviceId);
-        }
-        ApiResult r = http("POST", normalize(server) + "/api/license/validate", null,
-                "{\"device_id\":" + idNum + ",\"device_token\":\"" + MiniJson.esc(token) + "\"}");
-        requireOk(r, "validate");
-        boolean valid = r.body.contains("\"valid\":true");
-        String reason = MiniJson.str(r.body, "reason");
-        String exp = MiniJson.str(r.body, "expires_at");
-        String expMs = null;
-        if (exp != null) {
-            try { expMs = Long.toString(Instant.parse(exp).toEpochMilli()); }
-            catch (Exception ignore) { }
-        }
-        return new String[]{valid ? "true" : "false", reason == null ? "" : reason, expMs};
-    }
-
-    /** GET /api/license → {expiresMs, maxPhones, maxPcs, quotaBytes, userId}. */
-    static long[] license(State st, String bearer) throws Exception {
-        ApiResult r = http(st, "GET", "/api/license", bearer, null);
-        requireOk(r, "license");
-        String exp = MiniJson.str(r.body, "expires_at");
-        long expMs = exp == null ? -1 : Instant.parse(exp).toEpochMilli();
-        return new long[]{expMs,
-                MiniJson.num(r.body, "max_phones", 2),
-                MiniJson.num(r.body, "max_pcs", 1),
-                MiniJson.num(r.body, "quota_bytes", 0),
-                MiniJson.num(r.body, "user_id", -1)};
-    }
-
-    /** GET /api/provisioning → {publicNode, networkName, networkSecret}. */
-    static String[] provisioning(State st, String bearer) throws Exception {
-        ApiResult r = http(st, "GET", "/api/provisioning", bearer, null);
-        requireOk(r, "provisioning");
-        return new String[]{MiniJson.str(r.body, "public_node"),
-                MiniJson.str(r.body, "network_name"),
-                MiniJson.str(r.body, "network_secret")};
-    }
-
-    /** GET /api/devices → rows {id, kind, name, approved, revoked}. */
-    static List<String[]> listDevices(State st, String bearer) throws Exception {
-        ApiResult r = http(st, "GET", "/api/devices", bearer, null);
-        requireOk(r, "device list");
-        List<String[]> out = new ArrayList<>();
-        for (String obj : arrayObjects(r.body, "devices")) {
-            out.add(new String[]{
-                    Long.toString(MiniJson.num(obj, "id", -1)),
-                    MiniJson.str(obj, "kind"),
-                    MiniJson.str(obj, "name"),
-                    Boolean.toString(obj.contains("\"approved\":true")),
-                    Boolean.toString(obj.contains("\"revoked\":true"))});
-        }
-        return out;
-    }
-
-    /** Split a top-level JSON array field into its object literals. */
-    static List<String> arrayObjects(String json, String key) {
-        List<String> out = new ArrayList<>();
-        int i = json.indexOf("\"" + key + "\"");
-        if (i < 0) return out;
-        i = json.indexOf('[', i);
-        if (i < 0) return out;
-        int depth = 0, start = -1;
-        boolean inStr = false, esc = false;
-        for (int j = i; j < json.length(); j++) {
-            char c = json.charAt(j);
-            if (inStr) {
-                if (esc) esc = false;
-                else if (c == '\\') esc = true;
-                else if (c == '"') inStr = false;
-                continue;
+        synchronized void upsertPhotoMeta(long fileId, Long takenAt, Double lat, Double lon,
+                String city, String camera, Integer width, Integer height,
+                Integer orientation) throws SQLException {
+            try (PreparedStatement q = db.prepareStatement(
+                    "INSERT OR REPLACE INTO photo_meta (file_id, taken_at, lat, lon, "
+                            + "city, camera, width, height, orientation) "
+                            + "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)")) {
+                q.setLong(1, fileId);
+                if (takenAt == null) q.setNull(2, java.sql.Types.BIGINT); else q.setLong(2, takenAt);
+                if (lat == null) q.setNull(3, java.sql.Types.REAL); else q.setDouble(3, lat);
+                if (lon == null) q.setNull(4, java.sql.Types.REAL); else q.setDouble(4, lon);
+                if (city == null) q.setNull(5, java.sql.Types.VARCHAR); else q.setString(5, city);
+                if (camera == null) q.setNull(6, java.sql.Types.VARCHAR); else q.setString(6, camera);
+                if (width == null) q.setNull(7, java.sql.Types.INTEGER); else q.setInt(7, width);
+                if (height == null) q.setNull(8, java.sql.Types.INTEGER); else q.setInt(8, height);
+                if (orientation == null) q.setNull(9, java.sql.Types.INTEGER); else q.setInt(9, orientation);
+                q.executeUpdate();
             }
-            if (c == '"') { inStr = true; continue; }
-            if (c == '{') { if (depth == 0) start = j; depth++; }
-            if (c == '}') {
-                depth--;
-                if (depth == 0 && start >= 0) {
-                    out.add(json.substring(start, j + 1));
-                    start = -1;
+        }
+
+        synchronized void setAnalysisState(long fileId, String stage, String status,
+                String error) throws SQLException {
+            try (PreparedStatement q = db.prepareStatement(
+                    "INSERT OR REPLACE INTO analysis_state (file_id, stage, status, error, "
+                            + "updated_at) VALUES (?, ?, ?, ?, ?)")) {
+                q.setLong(1, fileId);
+                q.setString(2, stage);
+                q.setString(3, status);
+                if (error == null) q.setNull(4, java.sql.Types.VARCHAR); else q.setString(4, error);
+                q.setLong(5, System.currentTimeMillis());
+                q.executeUpdate();
+            }
+        }
+
+        private PhotoMeta getPhotoMeta(Connection c, long fileId) throws SQLException {
+            try (PreparedStatement q = c.prepareStatement(
+                    "SELECT * FROM photo_meta WHERE file_id = ?")) {
+                q.setLong(1, fileId);
+                try (ResultSet rs = q.executeQuery()) {
+                    return rs.next() ? toPhotoMeta(rs) : null;
                 }
             }
-            if (c == ']' && depth == 0) break;
         }
-        return out;
-    }
 
-    /** POST /api/devices/{id}/approve with the PC device token → response body. */
-    static String approveWithDevice(State st, String deviceId) throws Exception {
-        ApiResult r = http(st, "POST", "/api/devices/" + deviceId + "/approve",
-                st.pcDeviceToken, "");
-        if (!r.ok()) {
-            throw new IOException("approve failed: HTTP " + r.status + " " + r.body);
+        /** 只读连接版（控制 API 专用，见类注释的读分离说明）。 */
+        PhotoMeta getPhotoMetaRo(long fileId) throws SQLException {
+            if (roDb == null) {
+                synchronized (this) { return getPhotoMeta(db, fileId); }
+            }
+            synchronized (roLock) { return getPhotoMeta(roDb, fileId); }
         }
-        return r.body;
-    }
 
-    /** The stored session is dead (refresh rejected): password required again. */
-    static final class SessionDead extends Exception {
-        SessionDead(String m) { super(m); }
-    }
-
-    // ------------------------------------------------------- QR pc-login
-
-    /**
-     * POST /api/pc-login/tickets {device_name, device_uuid} → {ticket_id,
-     * secret, expires_at} (design v1.4 扫码登录）. The ticket is a one-time
-     * login offer: the desktop renders {t, s, srv} as a QR code and the
-     * account holder approves it from the phone. The device_uuid rides in
-     * the ticket (never in the QR payload) so the approve upserts this
-     * PC's existing device row. expires_at comes back raw — the control
-     * API normalizes it for the frontend countdown.
-     */
-    static String[] createPcLoginTicket(String server, String deviceName,
-                                        String deviceUuid) throws Exception {
-        ApiResult r = http("POST", normalize(server) + "/api/pc-login/tickets", null,
-                "{\"device_name\":\"" + MiniJson.esc(deviceName)
-                        + "\",\"device_uuid\":\"" + MiniJson.esc(deviceUuid) + "\"}");
-        requireOk(r, "pc-login ticket create");
-        return new String[]{MiniJson.str(r.body, "ticket_id"),
-                MiniJson.str(r.body, "secret"), MiniJson.str(r.body, "expires_at")};
-    }
-
-    /** GET /api/pc-login/tickets/{id}?secret= — raw passthrough (the
-     *  caller interprets status / HTTP 404|410 = expired). */
-    static ApiResult pcLoginTicketStatus(String server, String ticketId, String secret)
-            throws IOException, InterruptedException {
-        String url = normalize(server) + "/api/pc-login/tickets/"
-                + URLEncoder.encode(ticketId, StandardCharsets.UTF_8)
-                + "?secret=" + URLEncoder.encode(secret, StandardCharsets.UTF_8);
-        return http("GET", url, null, null);
-    }
-
-    /** A JSON field that may be encoded as a string or a bare number. */
-    static String strOrNum(String json, String key) {
-        String s = MiniJson.str(json, key);
-        if (s != null) return s;
-        long n = MiniJson.num(json, key, Long.MIN_VALUE);
-        return n == Long.MIN_VALUE ? null : Long.toString(n);
-    }
-
-    /**
-     * QR-login bootstrap: the phone approved a pc-login ticket and the
-     * service registered THIS PC, handing back one-time credentials
-     * {account, user_id, pc_device_id, device_token, refresh_token}.
-     * Lands on exactly the account.json shape [loginFlow] produces, so
-     * session persistence, sync and the mesh sidecar behave identically.
-     *
-     * The credentials are ONE-TIME (the ticket dies at approval), so the
-     * state is saved BEFORE anything that can fail; provisioning + sync
-     * are then best-effort — the periodic sync repairs them if the
-     * service hiccups, because syncOnce itself re-fetches provisioning.
-     */
-    static State qrLoginFlow(Path dataDir, BackupReceiver.Store store, String server,
-                             String credsJson, String pcIpOverride) throws Exception {
-        State st = new State();
-        st.dataDir = dataDir;
-        st.server = normalize(server);
-        st.account = MiniJson.str(credsJson, "account");
-        st.userId = strOrNum(credsJson, "user_id");
-        st.pcDeviceId = strOrNum(credsJson, "pc_device_id");
-        st.pcDeviceToken = MiniJson.str(credsJson, "device_token");
-        st.refreshToken = MiniJson.str(credsJson, "refresh_token");
-        if (st.pcDeviceToken == null || st.userId == null || st.pcDeviceId == null) {
-            throw new IOException("pc-login credentials incomplete");
-        }
-        st.pcIp = pcIpOverride != null ? pcIpOverride : DEFAULT_PC_IP;
-        // Provisioning fills these in AFTER this first save (the one-time
-        // credentials must land first); keep them non-null so save() never
-        // serializes a null, whatever MiniJson variant is on the classpath.
-        if (st.networkName == null) st.networkName = "";
-        if (st.networkSecret == null) st.networkSecret = "";
-        if (st.publicNode == null) st.publicNode = "";
-        st.save();
-        try {
-            String[] prov = provisioning(st, st.pcDeviceToken);
-            st.publicNode = prov[0];
-            st.networkName = prov[1];
-            st.networkSecret = prov[2];
-            st.save();
-        } catch (Exception e) {
-            BackupReceiver.log("qr login: provisioning deferred (" + e.getMessage() + ")");
-        }
-        try {
-            AccountLink.syncOnce(st, store);
-        } catch (Exception e) {
-            BackupReceiver.log("qr login: initial sync deferred (" + e.getMessage() + ")");
-        }
-        return st;
-    }
-
-    /**
-     * Mint a short-lived account access token from the stored refresh token
-     * (rotating it + re-saving, exactly like refreshSession). Some service
-     * calls — device revoke — accept only an account session, not the PC
-     * device token that approve/sync/provisioning run on.
-     */
-    static String accessViaRefresh(State st) throws Exception {
-        if (st.refreshToken == null || st.refreshToken.isEmpty()) {
-            throw new SessionDead("no refresh token stored");
-        }
-        ApiResult r = http("POST", st.server + "/api/auth/refresh", null,
-                "{\"refresh_token\":\"" + MiniJson.esc(st.refreshToken) + "\"}");
-        if (r.status == 401 || r.status == 403) {
-            throw new SessionDead("refresh rejected: HTTP " + r.status);
-        }
-        requireOk(r, "refresh");
-        String next = MiniJson.str(r.body, "refresh_token");
-        if (next != null && !next.isEmpty()) {
-            st.refreshToken = next;
-            try { st.save(); } catch (IOException ignore) { }
-        }
-        String access = MiniJson.str(r.body, "access_token");
-        if (access == null) throw new IOException("refresh returned no access_token");
-        return access;
-    }
-
-    /**
-     * POST /api/devices/{id}/revoke with an account session (see
-     * accessViaRefresh — the device token gets a 401 here) → response body.
-     */
-    static String revokeWithSession(State st, String deviceId) throws Exception {
-        String session = accessViaRefresh(st);
-        ApiResult r = http(st, "POST", "/api/devices/" + deviceId + "/revoke",
-                session, "");
-        if (!r.ok()) {
-            throw new IOException("revoke failed: HTTP " + r.status + " " + r.body);
-        }
-        return r.body;
-    }
-
-    // ------------------------------------------------------------- flows
-
-    /**
-     * Full bootstrap: password login → (reuse or register the PC device —
-     * the service approves at registration since login-is-network; the
-     * approve calls below are legacy no-ops kept for older services) →
-     * provisioning → save account.json → one sync. Returns the state.
-     */
-    static State loginFlow(Path dataDir, BackupReceiver.Store store, String server,
-                           String account, String password, String pubkeyB64,
-                           String pcIpOverride) throws Exception {
-        server = normalize(server);
-        String[] pair = login(server, account, password);
-        String session = pair[0];
-
-        State st = new State();
-        st.dataDir = dataDir;
-        st.server = server;
-        st.account = account;
-        st.refreshToken = pair[1];
-
-        long[] lic = license(st, session);
-        st.userId = Long.toString(lic[4]);
-
-        // Reuse a previous PC registration for this same server+account when
-        // it is still live — the license caps PCs at 1, so re-registering
-        // blindly would hit device_limit.
-        State old = load(dataDir);
-        boolean reused = false;
-        if (old != null && old.server.equals(server) && old.account.equals(account)
-                && old.pcDeviceId != null && old.pcDeviceToken != null) {
-            try {
-                for (String[] d : listDevices(old, old.pcDeviceToken)) {
-                    if (d[0].equals(old.pcDeviceId) && !"true".equals(d[4])) {
-                        st.pcDeviceId = old.pcDeviceId;
-                        st.pcDeviceToken = old.pcDeviceToken;
-                        st.pcIp = old.pcIp;
-                        reused = true;
-                        if (!"true".equals(d[3])) {
-                            http(st, "POST", "/api/devices/" + st.pcDeviceId + "/approve",
-                                    session, "");
+        private Map<Long, PhotoMeta> photoMetas(Connection c, List<Long> ids)
+                throws SQLException {
+            Map<Long, PhotoMeta> out = new HashMap<>();
+            for (int from = 0; from < ids.size(); from += 500) {
+                List<Long> chunk = ids.subList(from, Math.min(ids.size(), from + 500));
+                StringBuilder marks = new StringBuilder();
+                for (int i = 0; i < chunk.size(); i++) {
+                    if (i > 0) marks.append(',');
+                    marks.append('?');
+                }
+                try (PreparedStatement q = c.prepareStatement(
+                        "SELECT * FROM photo_meta WHERE file_id IN (" + marks + ")")) {
+                    for (int i = 0; i < chunk.size(); i++) q.setLong(i + 1, chunk.get(i));
+                    try (ResultSet rs = q.executeQuery()) {
+                        while (rs.next()) {
+                            PhotoMeta pm = toPhotoMeta(rs);
+                            out.put(pm.fileId, pm);
                         }
-                        break;
                     }
                 }
-            } catch (Exception ignore) { /* fall through to fresh registration */ }
+            }
+            return out;
         }
-        if (!reused) {
-            if (old != null && old.pcDeviceId != null && old.server.equals(server)
-                    && old.account.equals(account)) {
-                // Free the single PC slot held by our previous registration.
-                try {
-                    http(st, "POST", "/api/devices/" + old.pcDeviceId + "/revoke", session, "");
-                } catch (Exception ignore) { }
+
+        /** 一页记录的 photo_meta 批量取（/records 增补字段用），只读连接版。 */
+        Map<Long, PhotoMeta> photoMetasRo(List<Long> ids) throws SQLException {
+            if (ids.isEmpty()) return new HashMap<>();
+            if (roDb == null) {
+                synchronized (this) { return photoMetas(db, ids); }
             }
-            String hostname;
-            try {
-                hostname = InetAddress.getLocalHost().getHostName();
-            } catch (Exception e) {
-                hostname = "niubackup-pc";
+            synchronized (roLock) { return photoMetas(roDb, ids); }
+        }
+
+        /** 分析状态一行（status, error），无行返回 null；只读连接版。 */
+        String[] getAnalysisStateRo(long fileId, String stage) throws SQLException {
+            if (roDb == null) {
+                synchronized (this) { return analysisState(db, fileId, stage); }
             }
-            String regBody = "{\"kind\":\"pc\",\"name\":\"" + MiniJson.esc(hostname)
-                    + "\",\"pc_pubkey\":\"" + MiniJson.esc(pubkeyB64)
-                    + "\",\"device_uuid\":\"" + MiniJson.esc(deviceUuid(dataDir)) + "\"}";
-            ApiResult r = http(st, "POST", "/api/devices/register", session, regBody);
-            if (r.status == 409 && r.body.contains("device_limit")) {
-                // Reinstall case: a previous registration of this user still
-                // holds the single PC slot. The caller authenticated with the
-                // account password, so reclaiming the slot is legitimate:
-                // revoke the stale pc devices and retry once.
-                for (String[] d : listDevices(st, session)) {
-                    if ("pc".equals(d[1]) && !"true".equals(d[4])) {
-                        http(st, "POST", "/api/devices/" + d[0] + "/revoke", session, "");
+            synchronized (roLock) { return analysisState(roDb, fileId, stage); }
+        }
+
+        private String[] analysisState(Connection c, long fileId, String stage)
+                throws SQLException {
+            try (PreparedStatement q = c.prepareStatement(
+                    "SELECT status, error FROM analysis_state WHERE file_id = ? AND stage = ?")) {
+                q.setLong(1, fileId);
+                q.setString(2, stage);
+                try (ResultSet rs = q.executeQuery()) {
+                    if (!rs.next()) return null;
+                    return new String[]{rs.getString(1), rs.getString(2)};
+                }
+            }
+        }
+
+        /** 尚无 analysis_state(exif) 行的文件（补跑扫描），按备份时间倒序。 */
+        synchronized List<FileRow> listFilesMissingIntel(int limit) throws SQLException {
+            List<FileRow> out = new ArrayList<>();
+            try (PreparedStatement q = db.prepareStatement(
+                    "SELECT f.* FROM files f LEFT JOIN analysis_state a "
+                            + "ON a.file_id = f.id AND a.stage = 'exif' "
+                            + "WHERE a.file_id IS NULL "
+                            + "ORDER BY f.backed_at DESC, f.id DESC LIMIT ?")) {
+                q.setInt(1, limit);
+                try (ResultSet rs = q.executeQuery()) {
+                    while (rs.next()) out.add(toFileRow(rs));
+                }
+            }
+            return out;
+        }
+
+        synchronized int countFilesMissingIntel() throws SQLException {
+            try (PreparedStatement q = db.prepareStatement(
+                    "SELECT COUNT(*) FROM files f LEFT JOIN analysis_state a "
+                            + "ON a.file_id = f.id AND a.stage = 'exif' "
+                            + "WHERE a.file_id IS NULL");
+                    ResultSet rs = q.executeQuery()) {
+                return rs.next() ? rs.getInt(1) : 0;
+            }
+        }
+
+        // ---- 照片智能二期（photo_text / FTS5 搜索 / ocr 补跑） ----
+
+        /** 图片扩展名的 SQL 过滤（别名 f），与 PhotoIntel.isImageExt 保持一致。 */
+        private static final String IMG_EXT_WHERE =
+                "(LOWER(f.rel_path) LIKE '%.jpg' OR LOWER(f.rel_path) LIKE '%.jpeg' "
+                + "OR LOWER(f.rel_path) LIKE '%.png' OR LOWER(f.rel_path) LIKE '%.gif' "
+                + "OR LOWER(f.rel_path) LIKE '%.bmp' OR LOWER(f.rel_path) LIKE '%.webp' "
+                + "OR LOWER(f.rel_path) LIKE '%.heic' OR LOWER(f.rel_path) LIKE '%.heif')";
+
+        synchronized void upsertPhotoText(long fileId, String text, String blocksJson)
+                throws SQLException {
+            // 用 UPSERT 而非 INSERT OR REPLACE：REPLACE 的隐含删除不
+            // 触发 AFTER DELETE 触发器，FTS 索引会与内容表失步直至
+            // CORRUPT_VTAB（2026-11-14 集成自测实测）；UPSERT 的冲突
+            // 路径走 UPDATE，正好触发 photo_text_au 的索引维护。
+            try (PreparedStatement q = db.prepareStatement(
+                    "INSERT INTO photo_text (file_id, text, blocks, updated_at) "
+                            + "VALUES (?, ?, ?, ?) "
+                            + "ON CONFLICT(file_id) DO UPDATE SET text = excluded.text, "
+                            + "blocks = excluded.blocks, updated_at = excluded.updated_at")) {
+                q.setLong(1, fileId);
+                q.setString(2, text);
+                q.setString(3, blocksJson);
+                q.setLong(4, System.currentTimeMillis());
+                q.executeUpdate();
+            }
+        }
+
+        private String[] getPhotoText(Connection c, long fileId) throws SQLException {
+            try (PreparedStatement q = c.prepareStatement(
+                    "SELECT text, blocks FROM photo_text WHERE file_id = ?")) {
+                q.setLong(1, fileId);
+                try (ResultSet rs = q.executeQuery()) {
+                    if (!rs.next()) return null;
+                    return new String[]{rs.getString(1), rs.getString(2)};
+                }
+            }
+        }
+
+        /** 只读连接版（控制 API 专用）。无行返回 null；返回 [text, blocks]。 */
+        String[] getPhotoTextRo(long fileId) throws SQLException {
+            if (roDb == null) {
+                synchronized (this) { return getPhotoText(db, fileId); }
+            }
+            synchronized (roLock) { return getPhotoText(roDb, fileId); }
+        }
+
+        /** 某阶段各状态计数（/intel/status 用），只读连接版。 */
+        Map<String, Integer> analysisCountsRo(String stage) throws SQLException {
+            if (roDb == null) {
+                synchronized (this) { return analysisCounts(db, stage); }
+            }
+            synchronized (roLock) { return analysisCounts(roDb, stage); }
+        }
+
+        private Map<String, Integer> analysisCounts(Connection c, String stage)
+                throws SQLException {
+            Map<String, Integer> out = new HashMap<>();
+            try (PreparedStatement q = c.prepareStatement(
+                    "SELECT status, COUNT(*) FROM analysis_state WHERE stage = ? "
+                            + "GROUP BY status")) {
+                q.setString(1, stage);
+                try (ResultSet rs = q.executeQuery()) {
+                    while (rs.next()) out.put(rs.getString(1), rs.getInt(2));
+                }
+            }
+            return out;
+        }
+
+        /** /intel/status 的 pending 口径：尚无该阶段状态行的文件数（ocr/face 只数图片）。 */
+        int intelPendingRo(String stage) throws SQLException {
+            if (roDb == null) {
+                synchronized (this) { return intelPending(db, stage); }
+            }
+            synchronized (roLock) { return intelPending(roDb, stage); }
+        }
+
+        private int intelPending(Connection c, String stage) throws SQLException {
+            String sql = "SELECT COUNT(*) FROM files f LEFT JOIN analysis_state a "
+                    + "ON a.file_id = f.id AND a.stage = ? WHERE a.file_id IS NULL"
+                    + (PhotoIntel.STAGE_OCR.equals(stage)
+                            || PhotoIntel.STAGE_FACE.equals(stage)
+                            ? " AND " + IMG_EXT_WHERE : "");
+            try (PreparedStatement q = c.prepareStatement(sql)) {
+                q.setString(1, stage);
+                try (ResultSet rs = q.executeQuery()) {
+                    return rs.next() ? rs.getInt(1) : 0;
+                }
+            }
+        }
+
+        /** exif 已 done 但尚无 ocr 行的图片（OCR 补跑扫描），按备份时间倒序。 */
+        synchronized List<FileRow> listFilesMissingOcr(int limit) throws SQLException {
+            List<FileRow> out = new ArrayList<>();
+            try (PreparedStatement q = db.prepareStatement(
+                    "SELECT f.* FROM files f "
+                            + "JOIN analysis_state e ON e.file_id = f.id "
+                            + "AND e.stage = 'exif' AND e.status = 'done' "
+                            + "LEFT JOIN analysis_state a ON a.file_id = f.id "
+                            + "AND a.stage = 'ocr' "
+                            + "WHERE a.file_id IS NULL AND " + IMG_EXT_WHERE + " "
+                            + "ORDER BY f.backed_at DESC, f.id DESC LIMIT ?")) {
+                q.setInt(1, limit);
+                try (ResultSet rs = q.executeQuery()) {
+                    while (rs.next()) out.add(toFileRow(rs));
+                }
+            }
+            return out;
+        }
+
+        synchronized int countFilesMissingOcr() throws SQLException {
+            try (Statement q = db.createStatement();
+                    ResultSet rs = q.executeQuery(
+                            "SELECT COUNT(*) FROM files f "
+                                    + "JOIN analysis_state e ON e.file_id = f.id "
+                                    + "AND e.stage = 'exif' AND e.status = 'done' "
+                                    + "LEFT JOIN analysis_state a ON a.file_id = f.id "
+                                    + "AND a.stage = 'ocr' "
+                                    + "WHERE a.file_id IS NULL AND " + IMG_EXT_WHERE)) {
+                return rs.next() ? rs.getInt(1) : 0;
+            }
+        }
+
+        /** exif 已 done 但尚无 face 行的图片（人脸补跑扫描），按备份时间倒序。 */
+        synchronized List<FileRow> listFilesMissingFace(int limit) throws SQLException {
+            List<FileRow> out = new ArrayList<>();
+            try (PreparedStatement q = db.prepareStatement(
+                    "SELECT f.* FROM files f "
+                            + "JOIN analysis_state e ON e.file_id = f.id "
+                            + "AND e.stage = 'exif' AND e.status = 'done' "
+                            + "LEFT JOIN analysis_state a ON a.file_id = f.id "
+                            + "AND a.stage = 'face' "
+                            + "WHERE a.file_id IS NULL AND " + IMG_EXT_WHERE + " "
+                            + "ORDER BY f.backed_at DESC, f.id DESC LIMIT ?")) {
+                q.setInt(1, limit);
+                try (ResultSet rs = q.executeQuery()) {
+                    while (rs.next()) out.add(toFileRow(rs));
+                }
+            }
+            return out;
+        }
+
+        synchronized int countFilesMissingFace() throws SQLException {
+            try (Statement q = db.createStatement();
+                    ResultSet rs = q.executeQuery(
+                            "SELECT COUNT(*) FROM files f "
+                                    + "JOIN analysis_state e ON e.file_id = f.id "
+                                    + "AND e.stage = 'exif' AND e.status = 'done' "
+                                    + "LEFT JOIN analysis_state a ON a.file_id = f.id "
+                                    + "AND a.stage = 'face' "
+                                    + "WHERE a.file_id IS NULL AND " + IMG_EXT_WHERE)) {
+                return rs.next() ? rs.getInt(1) : 0;
+            }
+        }
+
+        // ------------------------------------------------ 三期：人脸 / 人物
+
+        /** 重跑一张照片的人脸前先清它旧的人脸行（封面行靠 ON DELETE 口径见 offerPersonCover）。 */
+        synchronized void deleteFacesOfFile(long fileId) throws SQLException {
+            try (PreparedStatement q = db.prepareStatement(
+                    "DELETE FROM faces WHERE file_id = ?")) {
+                q.setLong(1, fileId);
+                q.executeUpdate();
+            }
+        }
+
+        /** 插入一张脸并回新 id。 */
+        synchronized long insertFace(long fileId, FaceInsert f) throws SQLException {
+            try (PreparedStatement q = db.prepareStatement(
+                    "INSERT INTO faces(file_id, person_id, bbox, det_score, "
+                            + "embedding, created_at) VALUES (?, ?, ?, ?, ?, ?)")) {
+                q.setLong(1, fileId);
+                q.setLong(2, f.personId);
+                q.setString(3, f.bbox);
+                q.setDouble(4, f.detScore);
+                q.setBytes(5, f.embedding);
+                q.setLong(6, System.currentTimeMillis());
+                q.executeUpdate();
+            }
+            try (Statement q = db.createStatement();
+                    ResultSet rs = q.executeQuery("SELECT last_insert_rowid()")) {
+                return rs.next() ? rs.getLong(1) : -1;
+            }
+        }
+
+        /** 新建一个未命名人物（聚类新建组用），回新 id。 */
+        synchronized long createPerson() throws SQLException {
+            try (Statement q = db.createStatement()) {
+                q.executeUpdate("INSERT INTO persons(created_at) VALUES ("
+                        + System.currentTimeMillis() + ")");
+            }
+            try (Statement q = db.createStatement();
+                    ResultSet rs = q.executeQuery("SELECT last_insert_rowid()")) {
+                return rs.next() ? rs.getLong(1) : -1;
+            }
+        }
+
+        /** 人物封面：尚无封面、或新脸检测分更高时才换（封面只升不降，避免抖动）。 */
+        synchronized void offerPersonCover(long personId, long faceId, double score)
+                throws SQLException {
+            try (PreparedStatement q = db.prepareStatement(
+                    "UPDATE persons SET cover_face_id = ? WHERE id = ? AND ("
+                            + "cover_face_id IS NULL OR cover_face_id NOT IN "
+                            + "(SELECT id FROM faces) OR ? > COALESCE((SELECT det_score "
+                            + "FROM faces WHERE id = cover_face_id), -1))")) {
+                q.setLong(1, faceId);
+                q.setLong(2, personId);
+                q.setDouble(3, score);
+                q.executeUpdate();
+            }
+        }
+
+        /** 聚类质心重建用：某人全部成员 embedding（原始字节）。 */
+        synchronized List<byte[]> personEmbeddings(long personId) throws SQLException {
+            List<byte[]> out = new ArrayList<>();
+            try (PreparedStatement q = db.prepareStatement(
+                    "SELECT embedding FROM faces WHERE person_id = ?")) {
+                q.setLong(1, personId);
+                try (ResultSet rs = q.executeQuery()) {
+                    while (rs.next()) {
+                        byte[] b = rs.getBytes(1);
+                        if (b != null) out.add(b);
                     }
                 }
-                r = http(st, "POST", "/api/devices/register", session, regBody);
             }
-            requireOk(r, "pc device register");
-            st.pcDeviceId = Long.toString(MiniJson.num(r.body, "device_id", -1));
-            st.pcDeviceToken = MiniJson.str(r.body, "device_token");
-            ApiResult ap = http(st, "POST", "/api/devices/" + st.pcDeviceId + "/approve",
-                    session, "");
-            requireOk(ap, "pc device self-approve");
+            return out;
         }
-        if (pcIpOverride != null) st.pcIp = pcIpOverride;
-        if (st.pcIp == null) st.pcIp = DEFAULT_PC_IP;
 
-        String[] prov = provisioning(st, st.pcDeviceToken);
-        st.publicNode = prov[0];
-        st.networkName = prov[1];
-        st.networkSecret = prov[2];
-        st.save();
-        syncOnce(st, store);
-        return st;
-    }
-
-    /**
-     * One refresh cycle against the service: device states + license into the
-     * local store, provisioning rotation pickup. Runs on the PC device token.
-     */
-    static String syncOnce(State st, BackupReceiver.Store store) throws Exception {
-        List<String[]> devices = listDevices(st, st.pcDeviceToken);
-        int approved = 0, pending = 0;
-        for (String[] d : devices) {
-            boolean ap = "true".equals(d[3]);
-            boolean rv = "true".equals(d[4]);
-            if (ap && !rv) approved++; else if (!rv) pending++;
-            String hash = d[0].equals(st.pcDeviceId)
-                    ? Hash.hex(BackupReceiver.sha256(st.pcDeviceToken)) : null;
-            store.syncDevice(st.userId, d[0], d[2], d[1], ap, rv, hash);
-        }
-        long[] lic = license(st, st.pcDeviceToken);
-        store.upsertLicense(st.userId, lic[0], (int) lic[1], (int) lic[2]);
-        store.setMeta("quota_bytes", Long.toString(lic[3]));
-        store.setMeta("license_expires_at", Long.toString(lic[0]));
-        String[] prov = provisioning(st, st.pcDeviceToken);
-        if (prov[1] != null && (!prov[1].equals(st.networkName)
-                || !prov[2].equals(st.networkSecret) || !prov[0].equals(st.publicNode))) {
-            st.networkName = prov[1];
-            st.networkSecret = prov[2];
-            st.publicNode = prov[0];
-            st.save();
-        }
-        store.setMeta("last_sync_ok", Long.toString(System.currentTimeMillis()));
-        return "synced " + devices.size() + " devices (" + approved + " approved, "
-                + pending + " pending), "
-                + (lic[0] < 0 || lic[0] > 4_102_444_800_000L // <0 = none on file; >2100 = perpetual sentinel
-                        ? "license perpetual"
-                        : "license expires " + new java.util.Date(lic[0]).toString())
-                + ", network " + st.networkName;
-    }
-}
-
-/**
- * MeshSidecar — a supervised easytier-core child process joining THIS user's
- * nb- network (M4c). The receiver writes the TOML config from the account
- * provisioning (schema validated against easytier-core 2.7.0
- * easytier-core/src/config/toml.rs: top-level identity + [network_identity]
- * + [[peer]], `listeners = []`, `[secure_mode] enabled`), then launches the
- * core with its own RPC portal and
- * supervises it: on exit it is relaunched (rewriting the config first, so a
- * rotated network secret is picked up).
- *
- * Secure mode: the first launch tries `[secure_mode] enabled = true`. If the
- * process dies within the probe window for a non-privilege reason, it is
- * retried once without secure mode and the fallback is logged loudly —
- * 2.6.4 exposes no stable node public key to pin (see docs/m4b-notes.md),
- * so product clients run on the per-network legacy keys in that case.
- *
- * Linux privilege note: creating the TUN device needs CAP_NET_ADMIN or
- * root. A user-level launch fails with "tun device error / Operation not
- * permitted"; that failure is classified separately (secure mode is NOT
- * degraded for it). Installers must grant the capability (setcap on the
- * sidecar binary or a root systemd unit) — see docs/m4c-notes.md.
- */
-final class MeshSidecar {
-
-    static final int RPC_PORT = 15891;
-
-    private final Path dataDir;
-    private final AccountLink.State st;
-    private final String binOverride;
-    private final int rpcPort = RPC_PORT;
-
-    private volatile boolean stop;
-    private volatile Process proc;
-    private volatile boolean secureMode = true;
-    private volatile boolean secureFellBack;
-    private Thread supervisor;
-
-    MeshSidecar(Path dataDir, AccountLink.State st, String binOverride) {
-        this.dataDir = dataDir;
-        this.st = st;
-        this.binOverride = binOverride;
-    }
-
-    Path configFile() { return dataDir.resolve("easytier.toml"); }
-    Path logFile() { return dataDir.resolve("easytier.log"); }
-    boolean secureModeActive() { return secureMode && !secureFellBack; }
-    boolean isAlive() { return proc != null && proc.isAlive(); }
-
-    String resolveBin() {
-        List<String> candidates = new ArrayList<>();
-        if (binOverride != null) candidates.add(binOverride);
-        String env = System.getenv("NB_EASYTIER_BIN");
-        if (env != null && !env.isEmpty()) candidates.add(env);
-        try { // sibling of the jar/classes (jpackage app dir carries the sidecar here)
-            Path code = Paths.get(MeshSidecar.class.getProtectionDomain()
-                    .getCodeSource().getLocation().toURI());
-            Path dir = Files.isDirectory(code) ? code : code.getParent();
-            if (dir != null) candidates.add(dir.resolve("easytier-core").toString());
-        } catch (Exception ignore) { }
-        candidates.add(dataDir.resolve("sidecar").resolve("easytier-core").toString());
-        candidates.add("easytier-core");
-        for (String c : candidates) {
-            if (c.equals("easytier-core")) {
-                if (BackupReceiver.onPath("easytier-core")) return c;
-            } else if (Files.isExecutable(Paths.get(c))) {
-                return c;
+        /** 全部人物 id（质心缓存懒加载用，含 hidden 的——hidden 只是不展示）。 */
+        synchronized List<Long> allPersonIds() throws SQLException {
+            List<Long> out = new ArrayList<>();
+            try (Statement q = db.createStatement();
+                    ResultSet rs = q.executeQuery("SELECT id FROM persons")) {
+                while (rs.next()) out.add(rs.getLong(1));
             }
+            return out;
         }
-        return null;
-    }
 
-    void writeConfig() throws IOException {
-        StringBuilder b = new StringBuilder();
-        b.append("instance_name = \"niubackup-pc\"\n");
-        b.append("hostname = \"niubackup-pc\"\n");
-        b.append("ipv4 = \"").append(st.pcIp).append("/24\"\n");
-        b.append("dhcp = false\n");
-        b.append("listeners = []\n\n");
-        b.append("[network_identity]\n");
-        b.append("network_name = \"").append(tomlEsc(st.networkName)).append("\"\n");
-        b.append("network_secret = \"").append(tomlEsc(st.networkSecret)).append("\"\n\n");
-        b.append("[[peer]]\n");
-        b.append("uri = \"").append(tomlEsc(st.publicNode)).append("\"\n");
-        if (secureMode && !secureFellBack) {
-            // easytier-core 2.7.0 schema (easytier-core/src/config/toml.rs:
-            // Config.secure_mode is a top-level field): secure mode is its
-            // own [secure_mode] section. The 2.6.4 spelling
-            // `[flags] secure_mode = true` is rejected by 2.7.0.
-            b.append("\n[secure_mode]\nenabled = true\n");
-        }
-        Files.writeString(configFile(), b.toString(), StandardCharsets.UTF_8);
-        try {
-            Files.setPosixFilePermissions(configFile(),
-                    PosixFilePermissions.fromString("rw-------"));
-        } catch (Exception ignore) { }
-    }
-
-    private static String tomlEsc(String s) {
-        return s.replace("\\", "\\\\").replace("\"", "\\\"");
-    }
-
-    private boolean launch() {
-        try {
-            writeConfig();
-            String bin = resolveBin();
-            if (bin == null) {
-                BackupReceiver.log("mesh sidecar: easytier-core binary not found "
-                        + "(set --mesh-bin or NB_EASYTIER_BIN)");
-                return false;
+        /**
+         * 一键清除人脸数据（设计 §4.3）：删 faces / persons 全部行、
+         * 清 face 阶段状态行，并把开关 intel.face.enabled 置关（清完
+         * 不再自动重跑；用户重新打开开关后回填会自然补跑）。返回
+         * 删除计数 {faces, persons}。
+         */
+        synchronized int[] wipeFaceData() throws SQLException {
+            int nf, np;
+            try (Statement q = db.createStatement()) {
+                nf = q.executeUpdate("DELETE FROM faces");
+                np = q.executeUpdate("DELETE FROM persons");
+                q.executeUpdate("DELETE FROM analysis_state WHERE stage = 'face'");
             }
-            // Clear an orphaned instance of THIS config (a previous receiver
-            // process that died without stopping its child) — it would hold
-            // the TUN address and RPC portal and make this launch fail.
-            try {
-                new ProcessBuilder("pkill", "-f",
-                        "easytier-core -c " + configFile()).start().waitFor();
-                Thread.sleep(500);
-            } catch (Exception ignore) { }
-            ProcessBuilder pb = new ProcessBuilder(bin, "-c", configFile().toString(),
-                    "--rpc-portal", "127.0.0.1:" + rpcPort);
-            pb.redirectErrorStream(true);
-            pb.redirectOutput(ProcessBuilder.Redirect.appendTo(logFile().toFile()));
-            proc = pb.start();
-            BackupReceiver.log("mesh sidecar started: bin=" + bin + " network="
-                    + st.networkName + " ip=" + st.pcIp + " peer=" + st.publicNode
-                    + " secure_mode=" + (secureMode && !secureFellBack)
-                    + " (log: " + logFile() + ")");
-            return true;
-        } catch (Exception e) {
-            BackupReceiver.log("mesh sidecar launch failed: " + e);
-            return false;
+            setMeta("intel.face.enabled", "0");
+            return new int[]{nf, np};
         }
-    }
 
-    /** Tail of the sidecar log, for failure-cause classification. */
-    private String logTail() {
-        try {
-            if (!Files.isRegularFile(logFile())) return "";
-            byte[] all = Files.readAllBytes(logFile());
-            int from = Math.max(0, all.length - 4096);
-            return new String(all, from, all.length - from, StandardCharsets.UTF_8);
-        } catch (Exception e) {
-            return "";
-        }
-    }
-
-    /** Start the sidecar (with the secure-mode fallback) + supervision thread. */
-    void start() {
-        if (!launch()) return;
-        // Probe: a process that dies almost immediately gets classified by
-        // its log tail. A TUN permission failure is NOT a secure-mode
-        // failure (the sidecar needs CAP_NET_ADMIN or root — a packaging /
-        // install-time concern); only other startup deaths degrade secure
-        // mode, once.
-        try { Thread.sleep(3000); } catch (InterruptedException e) { return; }
-        if (!isAlive()) {
-            String tail = logTail();
-            if (tail.contains("tun") && tail.contains("not permitted")) {
-                BackupReceiver.log("mesh sidecar cannot create its TUN device: "
-                        + "easytier-core needs CAP_NET_ADMIN or root on Linux "
-                        + "(install-time privilege; not a secure-mode failure). "
-                        + "Supervisor keeps retrying; see " + logFile());
-            } else if (secureMode && !secureFellBack) {
-                secureFellBack = true;
-                BackupReceiver.log("mesh sidecar exited immediately with secure_mode=true; "
-                        + "retrying without secure mode (2.6.4 fallback, see docs)");
-                if (!launch()) return;
-                try { Thread.sleep(2000); } catch (InterruptedException e) { return; }
+        /**
+         * 人物列表（只读连接版）。deviceId 为 null = 账号口径（控制
+         * API）：封面取 persons.cover_face_id；非空 = fs 口径，与
+         * LIST 相同的 (user, device) 定位：只统计本设备文件上的
+         * 脸，封面取作用域内 det_score 最高的脸（保证封面图手机
+         * 能经 THUMB 取到）。hidden 的不列；按脸数降序。
+         */
+        List<PersonRow> listPersonsRo(String userId, String deviceId) throws SQLException {
+            if (roDb == null) {
+                synchronized (this) { return personsList(db, userId, deviceId); }
             }
+            synchronized (roLock) { return personsList(roDb, userId, deviceId); }
         }
-        if (!isAlive()) {
-            BackupReceiver.log("mesh sidecar is not running after launch attempts; "
-                    + "see " + logFile());
-        }
-        supervisor = new Thread(() -> {
-            long backoffMs = 5000;
-            while (!stop) {
-                try {
-                    Thread.sleep(backoffMs);
-                } catch (InterruptedException e) {
-                    return;
-                }
-                if (stop) return;
-                if (!isAlive()) {
-                    BackupReceiver.log("mesh sidecar exited; relaunching");
-                    launch();
-                    try { Thread.sleep(3000); } catch (InterruptedException e) { return; }
-                    backoffMs = isAlive() ? 5000 : Math.min(60_000, backoffMs * 2);
-                } else {
-                    backoffMs = 5000;
+
+        private List<PersonRow> personsList(Connection c, String userId, String deviceId)
+                throws SQLException {
+            List<PersonRow> out = new ArrayList<>();
+            String scope = deviceId == null ? "" : " AND f.device_id = ?";
+            try (PreparedStatement q = c.prepareStatement(
+                    "SELECT p.id, p.name, p.hidden, p.cover_face_id, COUNT(*) "
+                            + "FROM persons p "
+                            + "JOIN faces fa ON fa.person_id = p.id "
+                            + "JOIN files f ON f.id = fa.file_id "
+                            + "WHERE p.hidden = 0 AND f.user_id = ?" + scope + " "
+                            + "GROUP BY p.id ORDER BY COUNT(*) DESC, p.id ASC")) {
+                q.setString(1, userId);
+                if (deviceId != null) q.setString(2, deviceId);
+                try (ResultSet rs = q.executeQuery()) {
+                    while (rs.next()) {
+                        PersonRow p = new PersonRow();
+                        p.id = rs.getLong(1);
+                        p.name = rs.getString(2);
+                        p.hidden = rs.getInt(3);
+                        long cover = rs.getLong(4);
+                        p.coverFaceId = rs.wasNull() ? null : cover;
+                        p.count = rs.getInt(5);
+                        out.add(p);
+                    }
                 }
             }
-        }, "mesh-sidecar");
-        supervisor.setDaemon(true);
-        supervisor.start();
-    }
-
-    void stopSidecar() {
-        stop = true;
-        if (supervisor != null) supervisor.interrupt();
-        Process p = proc;
-        if (p != null) p.destroy();
-    }
-}
-
-/**
- * ControlApi — the loopback control API for the Tauri desktop shell
- * (--control). Binds 127.0.0.1 ONLY: the first free port in 28799..28808
- * wins, and the chosen port + a random per-process control token are
- * written to &lt;dataDir&gt;/control.json (mode 600). Every request must
- * carry the token in the X-Control-Token header. The shell is the only
- * intended client; the backup protocol socket is untouched.
- *
- * Login/logout ride the existing AccountLink flows (account.json is the
- * persisted session — see docs/session-persistence.md). Both answer
- * restart_required: the shell restarts the engine process so identity,
- * mesh bind and sidecar all come up under the new state, exactly as a
- * fresh launch would see it.
- */
-final class ControlApi {
-
-    static final int BASE_PORT = 28799;
-    static final int PORT_TRIES = 10;
-
-    private final BackupReceiver r;
-    private HttpServer server;
-    private String token;
-    private int port = -1;
-
-    ControlApi(BackupReceiver r) {
-        this.r = r;
-    }
-
-    Path file() { return r.dataDir.resolve("control.json"); }
-
-    void start() throws IOException {
-        byte[] raw = new byte[32];
-        new SecureRandom().nextBytes(raw);
-        token = Hash.hex(raw);
-        IOException last = null;
-        for (int i = 0; i < PORT_TRIES && server == null; i++) {
-            try {
-                server = HttpServer.create(
-                        new InetSocketAddress("127.0.0.1", BASE_PORT + i), 0);
-                port = BASE_PORT + i;
-            } catch (BindException e) {
-                last = e;
-            }
+            for (PersonRow p : out) fillPersonCover(c, p, userId, deviceId);
+            return out;
         }
-        if (server == null) throw last != null ? last : new IOException("no control port free");
-        server.createContext("/", this::dispatch);
-        server.setExecutor(java.util.concurrent.Executors.newCachedThreadPool(t -> {
-            Thread th = new Thread(t, "control-api");
-            th.setDaemon(true);
-            return th;
-        }));
-        server.start();
-        writeFile();
-        Runtime.getRuntime().addShutdownHook(new Thread(() -> {
-            try { Files.deleteIfExists(file()); } catch (Exception ignore) { }
-        }));
-        BackupReceiver.log("control API listening on 127.0.0.1:" + port
-                + " (token in " + file() + ")");
-    }
 
-    private void writeFile() throws IOException {
-        String json = "{\"port\":" + port
-                + ",\"token\":\"" + token + "\""
-                + ",\"pid\":" + ProcessHandle.current().pid()
-                + ",\"started_at_ms\":" + System.currentTimeMillis()
-                + ",\"data_dir\":\"" + MiniJson.esc(r.dataDir.toString()) + "\"}";
-        Files.createDirectories(r.dataDir);
-        Files.writeString(file(), json, StandardCharsets.UTF_8);
-        try {
-            Files.setPosixFilePermissions(file(),
-                    PosixFilePermissions.fromString("rw-------"));
-        } catch (Exception ignore) { /* non-POSIX fs */ }
-    }
-
-    // ------------------------------------------------------------- plumbing
-
-    private void dispatch(HttpExchange ex) {
-        try {
-            String method = ex.getRequestMethod();
-            String path = ex.getRequestURI().getPath();
-            if ("OPTIONS".equals(method)) {
-                ex.getResponseHeaders().set("Access-Control-Allow-Origin", "*");
-                ex.getResponseHeaders().set("Access-Control-Allow-Methods", "GET, POST, OPTIONS");
-                ex.getResponseHeaders().set("Access-Control-Allow-Headers",
-                        "X-Control-Token, Content-Type");
-                ex.sendResponseHeaders(204, -1);
-                return;
-            }
-            String presented = ex.getRequestHeaders().getFirst("X-Control-Token");
-            if (presented == null || !MessageDigest.isEqual(
-                    presented.getBytes(StandardCharsets.UTF_8),
-                    token.getBytes(StandardCharsets.UTF_8))) {
-                sendJson(ex, 401, "{\"ok\":false,\"error\":\"bad control token\"}");
-                return;
-            }
-            route(ex, method, path);
-        } catch (Exception e) {
-            try {
-                sendJson(ex, 500, "{\"ok\":false,\"error\":\""
-                        + MiniJson.esc(String.valueOf(e)) + "\"}");
-            } catch (Exception ignore) { }
-        } finally {
-            ex.close();
-        }
-    }
-
-    private void route(HttpExchange ex, String method, String path) throws Exception {
-        Map<String, String> q = query(ex.getRequestURI().getRawQuery());
-        if ("GET".equals(method) && path.equals("/status")) { status(ex); return; }
-        if ("GET".equals(method) && path.equals("/devices")) { devices(ex); return; }
-        if ("POST".equals(method) && path.startsWith("/devices/")
-                && path.endsWith("/approve")) {
-            String id = path.substring("/devices/".length(),
-                    path.length() - "/approve".length());
-            approve(ex, id);
-            return;
-        }
-        if ("POST".equals(method) && path.startsWith("/devices/")
-                && path.endsWith("/revoke")) {
-            String id = path.substring("/devices/".length(),
-                    path.length() - "/revoke".length());
-            revoke(ex, id);
-            return;
-        }
-        if ("GET".equals(method) && path.equals("/sessions")) {
-            sessions(ex, parseInt(q.get("limit"), 50));
-            return;
-        }
-        if ("GET".equals(method) && path.equals("/records")) {
-            records(ex, parseInt(q.get("limit"), 50), parseInt(q.get("offset"), 0));
-            return;
-        }
-        if ("GET".equals(method) && path.startsWith("/records/")) {
-            String rest = path.substring("/records/".length());
-            int slash = rest.indexOf('/');
-            if (slash > 0) {
-                long id = parseLong(rest.substring(0, slash), -1);
-                String what = rest.substring(slash + 1);
-                if (id >= 0 && what.equals("thumb")) { recordBytes(ex, id, true); return; }
-                if (id >= 0 && what.equals("preview")) { recordBytes(ex, id, false); return; }
-            }
-        }
-        if ("GET".equals(method) && path.equals("/logs")) {
-            logs(ex, parseInt(q.get("tail"), 200));
-            return;
-        }
-        if ("POST".equals(method) && path.equals("/account/login")) { login(ex); return; }
-        if ("POST".equals(method) && path.equals("/account/qr-ticket")) { qrTicketCreate(ex); return; }
-        if ("GET".equals(method) && path.startsWith("/account/qr-ticket/")) {
-            qrTicketPoll(ex, path.substring("/account/qr-ticket/".length()),
-                    q.get("secret"));
-            return;
-        }
-        if ("POST".equals(method) && path.equals("/account/logout")) { logout(ex); return; }
-        if ("POST".equals(method) && path.equals("/sync")) { sync(ex); return; }
-        sendJson(ex, 404, "{\"ok\":false,\"error\":\"no such endpoint\"}");
-    }
-
-    private static Map<String, String> query(String raw) {
-        Map<String, String> out = new HashMap<>();
-        if (raw == null) return out;
-        for (String pair : raw.split("&")) {
-            int eq = pair.indexOf('=');
-            if (eq > 0) {
-                out.put(URLDecoder.decode(pair.substring(0, eq), StandardCharsets.UTF_8),
-                        URLDecoder.decode(pair.substring(eq + 1), StandardCharsets.UTF_8));
-            }
-        }
-        return out;
-    }
-
-    private static int parseInt(String s, int dflt) {
-        try { return s == null ? dflt : Integer.parseInt(s.trim()); }
-        catch (Exception e) { return dflt; }
-    }
-
-    private static long parseLong(String s, long dflt) {
-        try { return s == null ? dflt : Long.parseLong(s.trim()); }
-        catch (Exception e) { return dflt; }
-    }
-
-    private void sendJson(HttpExchange ex, int status, String json) throws IOException {
-        byte[] b = json.getBytes(StandardCharsets.UTF_8);
-        ex.getResponseHeaders().set("Content-Type", "application/json; charset=utf-8");
-        ex.getResponseHeaders().set("Access-Control-Allow-Origin", "*");
-        ex.sendResponseHeaders(status, b.length);
-        try (OutputStream os = ex.getResponseBody()) { os.write(b); }
-    }
-
-    private void sendBytes(HttpExchange ex, byte[] b, String contentType,
-                           String extraKey, String extraVal) throws IOException {
-        ex.getResponseHeaders().set("Content-Type", contentType);
-        ex.getResponseHeaders().set("Access-Control-Allow-Origin", "*");
-        if (extraKey != null) ex.getResponseHeaders().set(extraKey, extraVal);
-        ex.sendResponseHeaders(200, b.length);
-        try (OutputStream os = ex.getResponseBody()) { os.write(b); }
-    }
-
-    private String body(HttpExchange ex) throws IOException {
-        return new String(ex.getRequestBody().readAllBytes(), StandardCharsets.UTF_8);
-    }
-
-    /** 409 when an endpoint needs an account session the engine doesn't have. */
-    private boolean needAccount(HttpExchange ex) throws IOException {
-        if (r.acct != null) return true;
-        sendJson(ex, 409, "{\"ok\":false,\"error\":\"no_account\","
-                + "\"detail\":\"no saved session; POST /account/login first\"}");
-        return false;
-    }
-
-    // ------------------------------------------------------------- endpoints
-
-    private void status(HttpExchange ex) throws Exception {
-        StringBuilder b = new StringBuilder("{\"ok\":true");
-        b.append(",\"receiver\":{\"serving\":").append(BackupReceiver.currentServer != null)
-         .append(",\"backup_port\":").append(r.port)
-         .append(",\"bind\":").append(r.bind == null ? "null"
-                 : "\"" + MiniJson.esc(r.bind) + "\"")
-         .append(",\"target_dir\":\"").append(MiniJson.esc(r.targetRoot.toString()))
-         .append("\",\"data_dir\":\"").append(MiniJson.esc(r.dataDir.toString()))
-         .append("\",\"account_mode\":").append(r.accountMode)
-         .append(",\"control_only\":").append(r.controlOnly).append('}');
-        // mesh
-        b.append(",\"mesh\":");
-        if (r.sidecar == null) {
-            b.append("{\"state\":\"off\"}");
-        } else {
-            b.append("{\"state\":\"").append(r.sidecar.isAlive() ? "up" : "down")
-             .append("\",\"secure_mode\":").append(r.sidecar.secureModeActive())
-             .append(",\"peers\":").append(peersJson()).append('}');
-        }
-        // account + license + storage
-        if (r.acct == null) {
-            b.append(",\"account\":null");
-        } else {
-            long exp = r.store.licenseExpiresAt(r.acct.userId);
-            String quota = r.store.getMeta("quota_bytes");
-            Long[] disk = diskSpace(r.targetRoot);
-            b.append(",\"account\":{\"account\":\"").append(MiniJson.esc(r.acct.account))
-             .append("\",\"user_id\":\"").append(MiniJson.esc(r.acct.userId))
-             .append("\",\"server\":\"").append(MiniJson.esc(r.acct.server))
-             .append("\",\"network\":\"").append(MiniJson.esc(r.acct.networkName))
-             .append("\",\"pc_ip\":\"").append(MiniJson.esc(r.acct.pcIp))
-             .append("\",\"pc_device_id\":\"").append(MiniJson.esc(r.acct.pcDeviceId))
-             .append("\"}")
-             .append(",\"license_expires_at\":").append(exp < 0 ? "null" : Long.toString(exp))
-             .append(",\"storage\":{\"used_bytes\":").append(r.store.filesBytesTotal(r.acct.userId))
-             .append(",\"quota_bytes\":").append(quota == null ? "null" : quota)
-             .append(",\"files\":").append(r.store.countFiles(r.acct.userId))
-             .append(",\"disk_total_bytes\":").append(disk == null ? "null" : Long.toString(disk[0]))
-             .append(",\"disk_free_bytes\":").append(disk == null ? "null" : Long.toString(disk[1]))
-             .append('}')
-             .append(",\"last_sync_ok_ms\":").append(r.lastSyncOkMs);
-        }
-        b.append(",\"server_time_ms\":").append(System.currentTimeMillis()).append('}');
-        sendJson(ex, 200, b.toString());
-    }
-
-    /**
-     * {total, usable} bytes of the volume holding p, or null when the
-     * volume cannot be read — the desktop storage page is disk-based
-     * (the license quota is gone: open-source/perpetual), so /status
-     * reports real capacity and the UI never has to invent numbers.
-     */
-    private static Long[] diskSpace(Path p) {
-        try {
-            Path q = p;
-            while (q != null && !Files.exists(q)) q = q.getParent();
-            if (q == null) return null;
-            FileStore fs = Files.getFileStore(q);
-            return new Long[]{fs.getTotalSpace(), fs.getUsableSpace()};
-        } catch (Exception e) {
-            return null;
-        }
-    }
-
-    /** Best-effort peer view from the sidecar's easytier-cli RPC portal. */
-    private String peersJson() {
-        if (!BackupReceiver.onPath("easytier-cli")) return "null";
-        Path tmp = null;
-        try {
-            tmp = Files.createTempFile("etpeerctl", ".txt");
-            Process p = new ProcessBuilder("easytier-cli",
-                    "--rpc-portal", "127.0.0.1:" + MeshSidecar.RPC_PORT, "peer")
-                    .redirectOutput(tmp.toFile())
-                    .redirectErrorStream(true)
-                    .start();
-            if (!p.waitFor(3, TimeUnit.SECONDS)) {
-                p.destroyForcibly();
-                return "null";
-            }
-            Pattern relay = Pattern.compile("relay\\((\\d+)\\)");
-            StringBuilder b = new StringBuilder("[");
-            boolean first = true;
-            for (String line : Files.readAllLines(tmp, StandardCharsets.UTF_8)) {
-                if (!line.contains("10.99.")) continue;
-                String ip = null;
-                for (String tok : line.split("\\s+")) {
-                    if (tok.startsWith("10.99.")) { ip = tok; break; }
-                }
-                if (ip == null) continue;
-                int cost;
-                Matcher m = relay.matcher(line);
-                if (m.find()) cost = Integer.parseInt(m.group(1));
-                else if (line.contains("p2p")) cost = 1;
-                else continue;
-                if (!first) b.append(',');
-                first = false;
-                b.append("{\"ipv4\":\"").append(ip).append("\",\"cost\":").append(cost)
-                 .append(",\"route\":\"").append(cost == 1 ? "p2p" : "relay").append("\"}");
-            }
-            return b.append(']').toString();
-        } catch (Exception e) {
-            return "null";
-        } finally {
-            if (tmp != null) try { Files.deleteIfExists(tmp); } catch (IOException ignore) { }
-        }
-    }
-
-    private void devices(HttpExchange ex) throws Exception {
-        if (!needAccount(ex)) return;
-        List<BackupReceiver.DeviceRow> rows = r.store.listDevices(r.acct.userId);
-        StringBuilder bound = new StringBuilder(), pending = new StringBuilder();
-        for (BackupReceiver.DeviceRow d : rows) {
-            String o = "{\"id\":\"" + MiniJson.esc(d.id)
-                    + "\",\"name\":\"" + MiniJson.esc(d.name == null ? "" : d.name)
-                    + "\",\"kind\":\"" + MiniJson.esc(d.kind == null ? "" : d.kind)
-                    + "\",\"approved\":" + d.approved
-                    + ",\"revoked\":" + d.revoked
-                    + ",\"is_this_pc\":" + d.id.equals(r.acct.pcDeviceId) + "}";
-            StringBuilder dst = (d.approved || d.revoked) ? bound : pending;
-            if (dst.length() > 0) dst.append(',');
-            dst.append(o);
-        }
-        sendJson(ex, 200, "{\"ok\":true,\"bound\":[" + bound + "],\"pending\":[" + pending + "]}");
-    }
-
-    private void approve(HttpExchange ex, String deviceId) throws Exception {
-        if (!needAccount(ex)) return;
-        try {
-            String res = AccountLink.approveWithDevice(r.acct, deviceId);
-            String syncNote = null;
-            try {
-                AccountLink.syncOnce(r.acct, r.store);
-                r.lastSyncOkMs = System.currentTimeMillis();
-            } catch (Exception e) {
-                syncNote = e.getMessage();
-            }
-            StringBuilder b = new StringBuilder("{\"ok\":true,\"result\":");
-            if (res != null && res.trim().startsWith("{")) b.append(res.trim());
-            else b.append('"').append(MiniJson.esc(res == null ? "" : res)).append('"');
-            if (syncNote != null) {
-                b.append(",\"sync_warning\":\"").append(MiniJson.esc(syncNote)).append('"');
-            }
-            sendJson(ex, 200, b.append('}').toString());
-        } catch (Exception e) {
-            sendJson(ex, 502, "{\"ok\":false,\"error\":\""
-                    + MiniJson.esc(String.valueOf(e.getMessage())) + "\"}");
-        }
-    }
-
-    private void revoke(HttpExchange ex, String deviceId) throws Exception {
-        if (!needAccount(ex)) return;
-        try {
-            String res = AccountLink.revokeWithSession(r.acct, deviceId);
-            try {
-                AccountLink.syncOnce(r.acct, r.store);
-                r.lastSyncOkMs = System.currentTimeMillis();
-            } catch (Exception ignore) { /* local view refreshes on next sync */ }
-            StringBuilder b = new StringBuilder("{\"ok\":true,\"result\":");
-            if (res != null && res.trim().startsWith("{")) b.append(res.trim());
-            else b.append('"').append(MiniJson.esc(res == null ? "" : res)).append('"');
-            sendJson(ex, 200, b.append('}').toString());
-        } catch (AccountLink.SessionDead e) {
-            sendJson(ex, 401, "{\"ok\":false,\"error\":\"session_expired\","
-                    + "\"detail\":\"" + MiniJson.esc(String.valueOf(e.getMessage())) + "\"}");
-        } catch (Exception e) {
-            sendJson(ex, 502, "{\"ok\":false,\"error\":\""
-                    + MiniJson.esc(String.valueOf(e.getMessage())) + "\"}");
-        }
-    }
-
-    private void sessions(HttpExchange ex, int limit) throws Exception {
-        List<String[]> rows = r.store.listSessions(Math.max(1, Math.min(limit, 200)));
-        StringBuilder b = new StringBuilder("{\"ok\":true,\"sessions\":[");
-        boolean first = true;
-        for (String[] s : rows) {
-            if (!first) b.append(',');
-            first = false;
-            b.append("{\"ts\":").append(s[0])
-             .append(",\"device_id\":\"").append(MiniJson.esc(s[1]))
-             .append("\",\"files_ok\":").append(s[2])
-             .append(",\"bytes\":").append(s[3])
-             .append(",\"result\":\"").append(MiniJson.esc(s[4])).append("\"}");
-        }
-        sendJson(ex, 200, b.append("]}").toString());
-    }
-
-    private void records(HttpExchange ex, int limit, int offset) throws Exception {
-        if (!needAccount(ex)) return;
-        limit = Math.max(1, Math.min(limit, 200));
-        offset = Math.max(0, offset);
-        List<BackupReceiver.FileRow> rows =
-                r.store.listFilesPage(r.acct.userId, limit, offset);
-        int total = r.store.countFiles(r.acct.userId);
-        StringBuilder b = new StringBuilder("{\"ok\":true,\"total\":").append(total)
-                .append(",\"records\":[");
-        boolean first = true;
-        for (BackupReceiver.FileRow f : rows) {
-            if (!first) b.append(',');
-            first = false;
-            b.append("{\"id\":").append(f.id)
-             .append(",\"device_id\":\"").append(MiniJson.esc(f.deviceId))
-             .append("\",\"path\":\"").append(MiniJson.esc(f.relPath))
-             .append("\",\"size\":").append(f.size)
-             .append(",\"sha256\":\"").append(f.sha256)
-             .append("\",\"backed_at\":").append(f.backedAt)
-             .append(",\"integrity\":\"").append(MiniJson.esc(f.integrity))
-             .append("\",\"thumb\":").append(f.thumb != null)
-             .append(",\"kind\":\"").append(kindOf(f.relPath))
-             .append("\",\"mime\":\"").append(mimeOf(f.relPath)).append("\"}");
-        }
-        sendJson(ex, 200, b.append("]}").toString());
-    }
-
-    private void recordBytes(HttpExchange ex, long id, boolean thumbOnly) throws Exception {
-        BackupReceiver.FileRow f = r.store.findFileById(id);
-        if (f == null) {
-            sendJson(ex, 404, "{\"ok\":false,\"error\":\"no such record\"}");
-            return;
-        }
-        Path thumbPath = null;
-        if (f.thumb != null) {
-            Path name = Paths.get(f.thumb).getFileName();
-            if (name != null) thumbPath = r.dataDir.resolve("thumbs").resolve(name);
-        }
-        boolean hasThumb = thumbPath != null && Files.isRegularFile(thumbPath);
-        if (thumbOnly) {
-            if (!hasThumb) {
-                sendJson(ex, 404, "{\"ok\":false,\"error\":\"no thumbnail\"}");
-                return;
-            }
-            sendBytes(ex, Files.readAllBytes(thumbPath), "image/jpeg", null, null);
-            return;
-        }
-        // preview: full bytes for web-renderable images; poster frame for
-        // videos; the JPEG thumb stands in for HEIC (WebKit cannot render it).
-        String kind = kindOf(f.relPath);
-        String mime = mimeOf(f.relPath);
-        if (kind.equals("image") && !mime.equals("image/heic") && !mime.equals("image/heif")) {
-            Path stored = BackupReceiver.safeResolve(r.targetRoot.resolve("users")
-                    .resolve(f.userId).resolve("devices").resolve(f.deviceId), f.relPath);
-            if (stored == null || !Files.isRegularFile(stored)) {
-                sendJson(ex, 404, "{\"ok\":false,\"error\":\"stored file missing\"}");
-                return;
-            }
-            sendBytes(ex, Files.readAllBytes(stored), mime, null, null);
-            return;
-        }
-        if (hasThumb) {
-            sendBytes(ex, Files.readAllBytes(thumbPath), "image/jpeg",
-                    "X-Preview-Fallback", "thumb");
-            return;
-        }
-        sendJson(ex, 404, "{\"ok\":false,\"error\":\"no preview available\"}");
-    }
-
-    private void logs(HttpExchange ex, int tail) throws IOException {
-        List<String> lines = BackupReceiver.logTail(Math.max(1, Math.min(tail, 400)));
-        StringBuilder b = new StringBuilder("{\"ok\":true,\"lines\":[");
-        for (int i = 0; i < lines.size(); i++) {
-            if (i > 0) b.append(',');
-            b.append('"').append(MiniJson.esc(lines.get(i))).append('"');
-        }
-        sendJson(ex, 200, b.append("]}").toString());
-    }
-
-    private void login(HttpExchange ex) throws Exception {
-        String json = body(ex);
-        String server = MiniJson.str(json, "server");
-        String account = MiniJson.str(json, "account");
-        String password = MiniJson.str(json, "password");
-        if (server == null || server.isEmpty()) server = BackupReceiver.DEFAULT_SERVER;
-        if (account == null || password == null || account.isEmpty() || password.isEmpty()) {
-            sendJson(ex, 400, "{\"ok\":false,\"error\":\"account and password are required\"}");
-            return;
-        }
-        try {
-            r.loadOrCreateKeys();
-            AccountLink.State st = AccountLink.loginFlow(r.dataDir, r.store,
-                    server, account, password, r.pubkeyB64(), null);
-            r.acct = st;
-            r.accountMode = true;
-            BackupReceiver.log("control API: login ok for " + st.account
-                    + " (user " + st.userId + "); engine restart required to serve under it");
-            sendJson(ex, 200, "{\"ok\":true,\"restart_required\":true"
-                    + ",\"user_id\":\"" + MiniJson.esc(st.userId)
-                    + "\",\"account\":\"" + MiniJson.esc(st.account)
-                    + "\",\"network\":\"" + MiniJson.esc(st.networkName) + "\"}");
-        } catch (Exception e) {
-            String msg = String.valueOf(e.getMessage());
-            int code = msg.contains("401") ? 401 : msg.contains("403") ? 403 : 502;
-            sendJson(ex, code, "{\"ok\":false,\"error\":\"" + MiniJson.esc(msg) + "\"}");
-        }
-    }
-
-    /** Server the in-flight QR ticket was created against (the poll must
-     *  hit the same service; the QR payload carries it for the phone). */
-    private volatile String qrTicketServer;
-
-    /**
-     * 扫码登录 step 1 (design v1.4): create a one-time pc-login ticket at
-     * the account service and hand the shell everything it renders —
-     * the QR payload is ONLY {t, s, srv} (no credential material), the
-     * countdown runs off expires_at_ms.
-     */
-    private void qrTicketCreate(HttpExchange ex) throws Exception {
-        if (r.acct != null) {
-            sendJson(ex, 409, "{\"ok\":false,\"error\":\"already_logged_in\"}");
-            return;
-        }
-        String json = body(ex);
-        String server = MiniJson.str(json, "server");
-        if (server == null || server.isEmpty()) server = BackupReceiver.DEFAULT_SERVER;
-        server = AccountLink.normalize(server);
-        String hostname;
-        try {
-            hostname = InetAddress.getLocalHost().getHostName();
-        } catch (Exception e) {
-            hostname = "niubackup-pc";
-        }
-        try {
-            String[] t = AccountLink.createPcLoginTicket(server, hostname,
-                    AccountLink.deviceUuid(r.dataDir));
-            if (t[0] == null || t[1] == null) {
-                sendJson(ex, 502, "{\"ok\":false,\"error\":\"ticket response incomplete\"}");
-                return;
-            }
-            qrTicketServer = server;
-            long expMs = normalizeExpires(t[2]);
-            String payload = "{\"t\":\"" + MiniJson.esc(t[0])
-                    + "\",\"s\":\"" + MiniJson.esc(t[1])
-                    + "\",\"srv\":\"" + MiniJson.esc(server) + "\"}";
-            sendJson(ex, 200, "{\"ok\":true,\"ticket_id\":\"" + MiniJson.esc(t[0])
-                    + "\",\"secret\":\"" + MiniJson.esc(t[1])
-                    + "\",\"expires_at_ms\":" + expMs
-                    + ",\"server\":\"" + MiniJson.esc(server)
-                    + "\",\"qr_payload\":\"" + MiniJson.esc(payload) + "\"}");
-        } catch (Exception e) {
-            sendJson(ex, 502, "{\"ok\":false,\"error\":\""
-                    + MiniJson.esc(String.valueOf(e.getMessage())) + "\"}");
-        }
-    }
-
-    /** expires_at arrives as epoch ms, epoch s, or an ISO-8601 string. */
-    private static long normalizeExpires(String raw) {
-        if (raw != null && !raw.isEmpty()) {
-            try {
-                long n = Long.parseLong(raw.trim());
-                return n < 10_000_000_000L ? n * 1000 : n;
-            } catch (NumberFormatException ignore) { }
-            try {
-                return Instant.parse(raw.trim()).toEpochMilli();
-            } catch (Exception ignore) { }
-        }
-        // Contract lifetime is 2 minutes; fall back to exactly that.
-        return System.currentTimeMillis() + 120_000;
-    }
-
-    /** The object literal containing "device_token" (top-level or nested). */
-    private static String credsObject(String bodyJson) {
-        int i = bodyJson.indexOf("\"device_token\"");
-        if (i < 0) return null;
-        int start = bodyJson.lastIndexOf('{', i);
-        if (start < 0) return null;
-        int depth = 0;
-        boolean inStr = false, esc = false;
-        for (int j = start; j < bodyJson.length(); j++) {
-            char c = bodyJson.charAt(j);
-            if (inStr) {
-                if (esc) esc = false;
-                else if (c == '\\') esc = true;
-                else if (c == '"') inStr = false;
-                continue;
-            }
-            if (c == '"') { inStr = true; continue; }
-            if (c == '{') depth++;
-            if (c == '}') {
-                depth--;
-                if (depth == 0) return bodyJson.substring(start, j + 1);
-            }
-        }
-        return null;
-    }
-
-    /**
-     * 扫码登录 step 2: poll the ticket. Non-approved states pass through
-     * ({status}); on approved the engine immediately runs the QR login
-     * flow — persisting account.json via the same shape as password
-     * login — and answers restart_required so the shell restarts the
-     * engine under the new identity.
-     */
-    private void qrTicketPoll(HttpExchange ex, String ticketId, String secret) throws Exception {
-        if (secret == null || secret.isEmpty()) {
-            sendJson(ex, 400, "{\"ok\":false,\"error\":\"secret required\"}");
-            return;
-        }
-        String server = qrTicketServer != null ? qrTicketServer
-                : (r.acct != null ? r.acct.server : BackupReceiver.DEFAULT_SERVER);
-        AccountLink.ApiResult res;
-        try {
-            res = AccountLink.pcLoginTicketStatus(server, ticketId, secret);
-        } catch (Exception e) {
-            sendJson(ex, 502, "{\"ok\":false,\"error\":\""
-                    + MiniJson.esc(String.valueOf(e.getMessage())) + "\"}");
-            return;
-        }
-        if (res.status == 404 || res.status == 410) {
-            sendJson(ex, 200, "{\"ok\":true,\"status\":\"expired\"}");
-            return;
-        }
-        if (!res.ok()) {
-            sendJson(ex, 502, "{\"ok\":false,\"error\":\"ticket poll HTTP "
-                    + res.status + "\"}");
-            return;
-        }
-        String st = MiniJson.str(res.body, "status");
-        if (st == null) st = "pending";
-        if (!"approved".equals(st)) {
-            sendJson(ex, 200, "{\"ok\":true,\"status\":\"" + MiniJson.esc(st) + "\"}");
-            return;
-        }
-        String creds = credsObject(res.body);
-        if (creds == null) {
-            sendJson(ex, 502, "{\"ok\":false,\"error\":\"approved but no credentials\"}");
-            return;
-        }
-        try {
-            r.loadOrCreateKeys();
-            AccountLink.State state = AccountLink.qrLoginFlow(
-                    r.dataDir, r.store, server, creds, null);
-            r.acct = state;
-            r.accountMode = true;
-            qrTicketServer = null;
-            BackupReceiver.log("control API: QR login ok for " + state.account
-                    + " (user " + state.userId + "); engine restart required");
-            sendJson(ex, 200, "{\"ok\":true,\"status\":\"approved\",\"restart_required\":true"
-                    + ",\"user_id\":\"" + MiniJson.esc(state.userId)
-                    + "\",\"account\":\"" + MiniJson.esc(state.account)
-                    + "\",\"network\":\"" + MiniJson.esc(state.networkName) + "\"}");
-        } catch (Exception e) {
-            sendJson(ex, 502, "{\"ok\":false,\"error\":\""
-                    + MiniJson.esc(String.valueOf(e.getMessage())) + "\"}");
-        }
-    }
-
-    private void logout(HttpExchange ex) throws IOException {
-        AccountLink.State st = r.acct;
-        if (st == null) st = AccountLink.load(r.dataDir);
-        if (st != null) AccountLink.logoutSession(st);
-        r.acct = null;
-        BackupReceiver.log("control API: logged out (saved session wiped)");
-        sendJson(ex, 200, "{\"ok\":true,\"restart_required\":true}");
-    }
-
-    private void sync(HttpExchange ex) throws Exception {
-        if (!needAccount(ex)) return;
-        try {
-            String summary = AccountLink.syncOnce(r.acct, r.store);
-            r.lastSyncOkMs = System.currentTimeMillis();
-            BackupReceiver.log("control API sync: " + summary);
-            sendJson(ex, 200, "{\"ok\":true,\"summary\":\""
-                    + MiniJson.esc(summary) + "\"}");
-        } catch (Exception e) {
-            sendJson(ex, 502, "{\"ok\":false,\"error\":\""
-                    + MiniJson.esc(String.valueOf(e.getMessage())) + "\"}");
-        }
-    }
-
-    // ------------------------------------------------------------- media types
-
-    static String kindOf(String path) {
-        String ext = extOf(path);
-        switch (ext) {
-            case "jpg": case "jpeg": case "png": case "gif": case "bmp":
-            case "webp": case "heic": case "heif":
-                return "image";
-            case "mp4": case "mov": case "mkv": case "avi": case "webm":
-            case "3gp": case "m4v":
-                return "video";
-            default:
-                return "other";
-        }
-    }
-
-    static String mimeOf(String path) {
-        switch (extOf(path)) {
-            case "jpg": case "jpeg": return "image/jpeg";
-            case "png": return "image/png";
-            case "gif": return "image/gif";
-            case "bmp": return "image/bmp";
-            case "webp": return "image/webp";
-            case "heic": return "image/heic";
-            case "heif": return "image/heif";
-            case "mp4": case "m4v": return "video/mp4";
-            case "mov": return "video/quicktime";
-            case "mkv": return "video/x-matroska";
-            case "webm": return "video/webm";
-            case "avi": return "video/x-msvideo";
-            case "3gp": return "video/3gpp";
-            default: return "application/octet-stream";
-        }
-    }
-
-    private static String extOf(String path) {
-        String name = path == null ? "" : path;
-        int slash = Math.max(name.lastIndexOf('/'), name.lastIndexOf('\\'));
-        if (slash >= 0) name = name.substring(slash + 1);
-        int dot = name.lastIndexOf('.');
-        return dot < 0 ? "" : name.substring(dot + 1).toLowerCase(Locale.ROOT);
-    }
-}
-
-/** Line I/O on the raw socket stream (never buffered: lines and file bytes share the stream). */
-final class Wire {
-    static String readLine(InputStream in) throws IOException {
-        ByteArrayOutputStream b = new ByteArrayOutputStream(128);
-        int c;
-        boolean any = false;
-        while ((c = in.read()) != -1) {
-            any = true;
-            if (c == '\n') break;
-            b.write(c);
-        }
-        if (!any) return null;
-        byte[] bytes = b.toByteArray();
-        int len = bytes.length;
-        if (len > 0 && bytes[len - 1] == '\r') len--;
-        return new String(bytes, 0, len, StandardCharsets.UTF_8);
-    }
-
-    static void writeLine(OutputStream out, String line) throws IOException {
-        out.write(line.getBytes(StandardCharsets.UTF_8));
-        out.write('\n');
-        out.flush();
-    }
-}
-
-final class Hash {
-    static String sha256(Path p) throws IOException {
-        MessageDigest md = digest();
-        try (InputStream in = Files.newInputStream(p)) {
-            byte[] buf = new byte[64 * 1024];
-            int n;
-            while ((n = in.read(buf)) != -1) md.update(buf, 0, n);
-        }
-        return hex(md.digest());
-    }
-
-    static MessageDigest digest() {
-        try { return MessageDigest.getInstance("SHA-256"); }
-        catch (Exception e) { throw new IllegalStateException(e); }
-    }
-
-    static String hex(byte[] d) {
-        StringBuilder b = new StringBuilder(d.length * 2);
-        for (byte x : d) {
-            b.append(Character.forDigit((x >> 4) & 0xF, 16));
-            b.append(Character.forDigit(x & 0xF, 16));
-        }
-        return b.toString();
-    }
-}
-
-/**
- * The bare minimum of JSON for our flat control messages: string escaping on the
- * way out, and flat "key": "string" / "key": number extraction on the way in.
- * Both ends are ours and the shape is fixed, so a real parser would be overkill.
- */
-final class MiniJson {
-    static String esc(String s) {
-        if (s == null) return "";
-        StringBuilder b = new StringBuilder(s.length() + 8);
-        for (int i = 0; i < s.length(); i++) {
-            char c = s.charAt(i);
-            switch (c) {
-                case '"': b.append("\\\""); break;
-                case '\\': b.append("\\\\"); break;
-                case '\n': b.append("\\n"); break;
-                case '\r': b.append("\\r"); break;
-                case '\t': b.append("\\t"); break;
-                default:
-                    if (c < 0x20) b.append(String.format("\\u%04x", (int) c));
-                    else b.append(c);
-            }
-        }
-        return b.toString();
-    }
-
-    static String str(String json, String key) {
-        int i = afterKey(json, key);
-        if (i < 0) return null;
-        i = skipWs(json, i);
-        if (i >= json.length() || json.charAt(i) != '"') return null;
-        StringBuilder b = new StringBuilder();
-        i++;
-        while (i < json.length()) {
-            char c = json.charAt(i++);
-            if (c == '"') return b.toString();
-            if (c == '\\' && i < json.length()) {
-                char e = json.charAt(i++);
-                switch (e) {
-                    case 'n': b.append('\n'); break;
-                    case 't': b.append('\t'); break;
-                    case 'r': b.append('\r'); break;
-                    case 'u':
-                        if (i + 4 <= json.length()) {
-                            b.append((char) Integer.parseInt(json.substring(i, i + 4), 16));
-                            i += 4;
-                        }
-                        break;
-                    default: b.append(e); break;
-                }
+        /** 补 PersonRow 的封面字段（封面脸 → 文件路径 + bbox + 原图尺寸）。 */
+        private void fillPersonCover(Connection c, PersonRow p, String userId,
+                String deviceId) throws SQLException {
+            String sql;
+            if (deviceId == null) {
+                if (p.coverFaceId == null) return; // 无封面（理论上不出现）
+                sql = "SELECT f.id, f.rel_path, fa.bbox FROM faces fa "
+                        + "JOIN files f ON f.id = fa.file_id "
+                        + "WHERE fa.id = ? AND f.user_id = ?";
             } else {
-                b.append(c);
+                sql = "SELECT f.id, f.rel_path, fa.bbox FROM faces fa "
+                        + "JOIN files f ON f.id = fa.file_id "
+                        + "WHERE fa.person_id = ? AND f.user_id = ? "
+                        + "AND f.device_id = ? "
+                        + "ORDER BY fa.det_score DESC LIMIT 1";
+            }
+            try (PreparedStatement q = c.prepareStatement(sql)) {
+                if (deviceId == null) {
+                    q.setLong(1, p.coverFaceId);
+                    q.setString(2, userId);
+                } else {
+                    q.setLong(1, p.id);
+                    q.setString(2, userId);
+                    q.setString(3, deviceId);
+                }
+                try (ResultSet rs = q.executeQuery()) {
+                    if (rs.next()) {
+                        p.coverFileId = rs.getLong(1);
+                        p.coverPath = rs.getString(2);
+                        p.coverBbox = rs.getString(3);
+                    }
+                }
+            }
+            if (p.coverFileId != null) {
+                try (PreparedStatement q = c.prepareStatement(
+                        "SELECT width, height FROM photo_meta WHERE file_id = ?")) {
+                    q.setLong(1, p.coverFileId);
+                    try (ResultSet rs = q.executeQuery()) {
+                        if (rs.next()) {
+                            int w = rs.getInt(1);
+                            p.coverWidth = rs.wasNull() ? null : w;
+                            int h = rs.getInt(2);
+                            p.coverHeight = rs.wasNull() ? null : h;
+                        }
+                    }
+                }
             }
         }
-        return null;
-    }
 
-    static long num(String json, String key, long dflt) {
-        int i = afterKey(json, key);
-        if (i < 0) return dflt;
-        i = skipWs(json, i);
-        int start = i;
-        if (i < json.length() && json.charAt(i) == '-') i++;
-        while (i < json.length() && Character.isDigit(json.charAt(i))) i++;
-        if (i == start) return dflt;
-        try { return Long.parseLong(json.substring(start, i)); }
-        catch (NumberFormatException e) { return dflt; }
-    }
+        /** 某人物的文件分页（控制 API /gallery/persons/{id}/photos 用），去重 + 备份时间倒序。 */
+        List<FileRow> listPersonFilesPageRo(long personId, String userId, int limit,
+                int offset) throws SQLException {
+            if (roDb == null) {
+                synchronized (this) {
+                    return personFilesPage(db, personId, userId, null, limit, offset);
+                }
+            }
+            synchronized (roLock) {
+                return personFilesPage(roDb, personId, userId, null, limit, offset);
+            }
+        }
 
-    /** Index just past the ':' of "key", or -1. */
-    private static int afterKey(String json, String key) {
-        int i = json.indexOf("\"" + key + "\"");
-        if (i < 0) return -1;
-        i = json.indexOf(':', i + key.length() + 2);
-        return i < 0 ? -1 : i + 1;
-    }
+        int countPersonFilesRo(long personId, String userId) throws SQLException {
+            if (roDb == null) {
+                synchronized (this) { return personFilesCount(db, personId, userId, null); }
+            }
+            synchronized (roLock) { return personFilesCount(roDb, personId, userId, null); }
+        }
 
-    private static int skipWs(String s, int i) {
-        while (i < s.length() && (s.charAt(i) == ' ' || s.charAt(i) == '\t')) i++;
-        return i;
+        private List<FileRow> personFilesPage(Connection c, long personId, String userId,
+                String deviceId, int limit, int offset) throws SQLException {
+            List<FileRow> out = new ArrayList<>();
+            String scope = deviceId == null ? "" : " AND f.device_id = ?";
+            try (PreparedStatement q = c.prepareStatement(
+                    "SELECT f.* FROM files f WHERE f.user_id = ?" + scope + " AND f.id IN "
+                            + "(SELECT file_id FROM faces WHERE person_id = ?) "
+                            + "ORDER BY f.backed_at DESC, f.id DESC LIMIT ? OFFSET ?")) {
+                q.setString(1, userId);
+                int i = 2;
+                if (deviceId != null) q.setString(i++, deviceId);
+                q.setLong(i++, personId);
+                q.setInt(i++, limit);
+                q.setInt(i, offset);
+                try (ResultSet rs = q.executeQuery()) {
+                    while (rs.next()) out.add(toFileRow(rs));
+                }
+            }
+            return out;
+        }
+
+        private int personFilesCount(Connection c, long personId, String userId,
+                String deviceId) throws SQLException {
+            String scope = deviceId == null ? "" : " AND f.device_id = ?";
+            try (PreparedStatement q = c.prepareStatement(
+                    "SELECT COUNT(*) FROM files f WHERE f.user_id = ?" + scope
+                            + " AND f.id IN (SELECT file_id FROM faces "
+                            + "WHERE person_id = ?)")) {
+                q.setString(1, userId);
+                if (deviceId != null) q.setString(2, deviceId);
+                q.setLong(deviceId == null ? 2 : 3, personId);
+                try (ResultSet rs = q.executeQuery()) {
+                    return rs.next() ? rs.getInt(1) : 0;
+                }
+            }
+        }
+
+        /** fs PERSON_PHOTOS：某人物在本 (user, device) 作用域内的文件路径，备份时间倒序。 */
+        List<String> listPersonPathsFs(String userId, String deviceId, long personId)
+                throws SQLException {
+            if (roDb == null) {
+                synchronized (this) {
+                    return personPaths(db, userId, deviceId, personId);
+                }
+            }
+            synchronized (roLock) { return personPaths(roDb, userId, deviceId, personId); }
+        }
+
+        private List<String> personPaths(Connection c, String userId, String deviceId,
+                long personId) throws SQLException {
+            List<FileRow> rows = personFilesPage(c, personId, userId, deviceId, 5000, 0);
+            List<String> out = new ArrayList<>();
+            for (FileRow r : rows) out.add(r.relPath);
+            return out;
+        }
+
+        /**
+         * 改名（命名只由用户显式提交）：先校验该人物在本账号文件
+         * 上确有脸（防越权改到别的账号的人物——人物本身是账号内
+         * 实体，其脸必挂在本账号文件上），再更新。
+         */
+        synchronized boolean renamePersonForUser(long personId, String userId, String name)
+                throws SQLException {
+            try (PreparedStatement q = db.prepareStatement(
+                    "SELECT COUNT(*) FROM faces fa JOIN files f ON f.id = fa.file_id "
+                            + "WHERE fa.person_id = ? AND f.user_id = ?")) {
+                q.setLong(1, personId);
+                q.setString(2, userId);
+                try (ResultSet rs = q.executeQuery()) {
+                    if (!rs.next() || rs.getInt(1) == 0) return false;
+                }
+            }
+            try (PreparedStatement q = db.prepareStatement(
+                    "UPDATE persons SET name = ? WHERE id = ?")) {
+                if (name == null) q.setNull(1, Types.VARCHAR);
+                else q.setString(1, name);
+                q.setLong(2, personId);
+                return q.executeUpdate() > 0;
+            }
+        }
+
+        /** /gallery/search 的命中行。 */
+        static final class TextHit {
+            long fileId;
+            String relPath;
+            Long takenAt;
+            String snippet;
+        }
+
+        /**
+         * 图中文字搜索（/gallery/search 用），只读连接版。≥3 字的词走
+         * FTS5（trigram）MATCH——整串加引号按短语查，避免用户输入被
+         * 当成 FTS 语法；短词（trigram 凑不出三元组）与 FTS 不可用时
+         * 走 LIKE 子串匹配兜底。userId 非空时按账号过滤（控制 API
+         * 的账号口径）。
+         */
+        List<TextHit> searchPhotoTextRo(String query, int limit, String userId)
+                throws SQLException {
+            return searchPhotoTextRo(query, limit, userId, null);
+        }
+
+        /**
+         * searchPhotoTextRo 的 device 作用域变体（fs SEARCH 用）：口径
+         * 与账号版完全一致（同 FTS/LIKE 选路、同 snippet 风格），只多
+         * 一条 f.device_id 过滤——供 (user, device) 作用域的会话检索
+         * 复用同一套实现，不另写一份。deviceId 为 null 时不限设备。
+         */
+        List<TextHit> searchPhotoTextRo(String query, int limit, String userId,
+                String deviceId) throws SQLException {
+            if (roDb == null) {
+                synchronized (this) {
+                    return searchPhotoText(db, query, limit, userId, deviceId);
+                }
+            }
+            synchronized (roLock) {
+                return searchPhotoText(roDb, query, limit, userId, deviceId);
+            }
+        }
+
+        private List<TextHit> searchPhotoText(Connection c, String query, int limit,
+                String userId, String deviceId) throws SQLException {
+            List<TextHit> out = new ArrayList<>();
+            String q = query == null ? "" : query.trim();
+            if (q.isEmpty()) return out;
+            String scope = (userId != null ? " AND f.user_id = ?" : "")
+                    + (deviceId != null ? " AND f.device_id = ?" : "");
+            if (photoTextFts && q.length() >= 3) {
+                String sql = "SELECT f.id, f.rel_path, pm.taken_at, "
+                        + "snippet(photo_text_fts, 0, '[', ']', '…', 16) "
+                        + "FROM photo_text_fts JOIN files f ON f.id = photo_text_fts.rowid "
+                        + "LEFT JOIN photo_meta pm ON pm.file_id = f.id "
+                        + "WHERE photo_text_fts MATCH ?"
+                        + scope
+                        + " ORDER BY f.backed_at DESC LIMIT ?";
+                try (PreparedStatement ps = c.prepareStatement(sql)) {
+                    int i = 1;
+                    ps.setString(i++, "\"" + q.replace("\"", "\"\"") + "\"");
+                    if (userId != null) ps.setString(i++, userId);
+                    if (deviceId != null) ps.setString(i++, deviceId);
+                    ps.setInt(i, limit);
+                    try (ResultSet rs = ps.executeQuery()) {
+                        while (rs.next()) out.add(toTextHit(rs, rs.getString(4)));
+                    }
+                }
+                return out;
+            }
+            String like = "%" + q.replace("\\", "\\\\").replace("%", "\\%")
+                    .replace("_", "\\_") + "%";
+            String sql = "SELECT f.id, f.rel_path, pm.taken_at, pt.text "
+                    + "FROM photo_text pt JOIN files f ON f.id = pt.file_id "
+                    + "LEFT JOIN photo_meta pm ON pm.file_id = f.id "
+                    + "WHERE pt.text LIKE ? ESCAPE '\\'"
+                    + scope
+                    + " ORDER BY f.backed_at DESC LIMIT ?";
+            try (PreparedStatement ps = c.prepareStatement(sql)) {
+                int i = 1;
+                ps.setString(i++, like);
+                if (userId != null) ps.setString(i++, userId);
+                    if (deviceId != null) ps.setString(i++, deviceId);
+                ps.setInt(i, limit);
+                try (ResultSet rs = ps.executeQuery()) {
+                    while (rs.next()) {
+                        out.add(toTextHit(rs, likeSnippet(rs.getString(4), q)));
+                    }
+                }
+            }
+            return out;
+        }
+
+        private TextHit toTextHit(ResultSet rs, String snippet) throws SQLException {
+            TextHit h = new TextHit();
+            h.fileId = rs.getLong(1);
+            h.relPath = rs.getString(2);
+            long ta = rs.getLong(3);
+            h.takenAt = rs.wasNull() ? null : ta;
+            h.snippet = snippet;
+            return h;
+        }
+
+        /** LIKE 路径的摘录：命中处 ±24 字、省略号、方括号标命中（与 FTS snippet 同风格）。 */
+        private static String likeSnippet(String text, String q) {
+            if (text == null) return "";
+            int idx = text.toLowerCase(Locale.ROOT).indexOf(q.toLowerCase(Locale.ROOT));
+            if (idx < 0) idx = 0;
+            int end = Math.min(text.length(), idx + q.length());
+            int from = Math.max(0, idx - 24);
+            int to = Math.min(text.length(), end + 24);
+            StringBuilder b = new StringBuilder();
+            if (from > 0) b.append('…');
+            b.append(text, from, idx).append('[')
+                    .append(text, idx, end)
+                    .append(']').append(text, end, to);
+            if (to < text.length()) b.append('…');
+            return b.toString().replace('\n', ' ');
+        }
+
+        /** fs SEARCH 的命中行（手机搜电脑记录）。 */
+        static final class FsSearchHit {
+            String relPath;
+            String kind;
+            Long takenAt;
+            String city;
+            String snippet;
+        }
+
+        /** fs SEARCH 的城市计数（手机端地点筛选对话框用）。 */
+        static final class FsCityCount {
+            String city;
+            int count;
+        }
+
+        /** fs SEARCH 的整包结果：total 是过滤后总数，hits 是前 limit 条。 */
+        static final class FsSearchResult {
+            int total;
+            List<FsSearchHit> hits = new ArrayList<>();
+            List<FsCityCount> cities = new ArrayList<>();
+        }
+
+        /**
+         * 手机搜电脑记录（fs SEARCH），只读连接版。作用域与 fs LIST
+         * 一致：(userId, deviceId) 本设备文件。q 非空 = 文件名 LIKE
+         * 命中 ∪ 图中文字命中（searchPhotoText 的 device 作用域
+         * 变体，snippet 只挂文字命中）；q 为空 = 纯筛选浏览。过滤：
+         * kind 走 ControlApi.kindOf 同口径（作用域行数是本设备文件
+         * 量级，逐行在内存里判）；city 精确匹配 photo_meta.city；
+         * loc=1 要求 lat 非空，loc=2 要求 city 与 lat 皆空（无
+         * photo_meta 行经 LEFT JOIN 读作全空，即无定位）。排序：
+         * taken_at 优先、缺失用 backed_at，倒序。cities 是在
+         * (作用域, q, kind) 下忽略 city/loc 过滤的城市计数（降序、
+         * 上限 30），供手机端地点对话框在选城市前先拿到分布。
+         */
+        FsSearchResult searchFilesFsRo(String userId, String deviceId, String q,
+                String kind, String city, int loc, int limit) throws SQLException {
+            if (roDb == null) {
+                synchronized (this) {
+                    return searchFilesFs(db, userId, deviceId, q, kind, city, loc, limit);
+                }
+            }
+            synchronized (roLock) {
+                return searchFilesFs(roDb, userId, deviceId, q, kind, city, loc, limit);
+            }
+        }
+
+        private FsSearchResult searchFilesFs(Connection c, String userId,
+                String deviceId, String q, String kind, String city, int loc,
+                int limit) throws SQLException {
+            FsSearchResult res = new FsSearchResult();
+            String query = q == null ? "" : q.trim();
+            // 候选集：q 非空时先收窄到 文件名命中 ∪ 文字命中（文字
+            // 命中内部上限 1000 条，作用域总量是本设备文件数，同量级）。
+            Set<Long> candidates = null;
+            Map<Long, String> snippets = new HashMap<>();
+            if (!query.isEmpty()) {
+                candidates = new HashSet<>();
+                for (TextHit h : searchPhotoText(c, query, 1000, userId, deviceId)) {
+                    candidates.add(h.fileId);
+                    snippets.put(h.fileId, h.snippet);
+                }
+                String like = "%" + query.replace("\\", "\\\\").replace("%", "\\%")
+                        .replace("_", "\\_") + "%";
+                try (PreparedStatement ps = c.prepareStatement(
+                        "SELECT id FROM files WHERE user_id = ? AND device_id = ?"
+                                + " AND rel_path LIKE ? ESCAPE '\\'")) {
+                    ps.setString(1, userId);
+                    ps.setString(2, deviceId);
+                    ps.setString(3, like);
+                    try (ResultSet rs = ps.executeQuery()) {
+                        while (rs.next()) candidates.add(rs.getLong(1));
+                    }
+                }
+                if (candidates.isEmpty()) return res;
+            }
+            StringBuilder sql = new StringBuilder(
+                    "SELECT f.id, f.rel_path, pm.taken_at, pm.city, pm.lat "
+                            + "FROM files f LEFT JOIN photo_meta pm ON pm.file_id = f.id "
+                            + "WHERE f.user_id = ? AND f.device_id = ?");
+            if (candidates != null) {
+                sql.append(" AND f.id IN (");
+                boolean first = true;
+                for (Long ignored : candidates) {
+                    if (!first) sql.append(',');
+                    first = false;
+                    sql.append('?');
+                }
+                sql.append(')');
+            }
+            sql.append(" ORDER BY COALESCE(pm.taken_at, f.backed_at) DESC");
+            Map<String, Integer> cityCounts = new HashMap<>();
+            try (PreparedStatement ps = c.prepareStatement(sql.toString())) {
+                int i = 1;
+                ps.setString(i++, userId);
+                ps.setString(i++, deviceId);
+                if (candidates != null) {
+                    for (Long id : candidates) ps.setLong(i++, id);
+                }
+                try (ResultSet rs = ps.executeQuery()) {
+                    while (rs.next()) {
+                        long id = rs.getLong(1);
+                        String relPath = rs.getString(2);
+                        long ta = rs.getLong(3);
+                        Long takenAt = rs.wasNull() ? null : ta;
+                        String rowCity = rs.getString(4);
+                        double la = rs.getDouble(5);
+                        Double lat = rs.wasNull() ? null : la;
+                        String rowKind = ControlApi.kindOf(relPath);
+                        if (kind != null && !kind.isEmpty() && !kind.equals(rowKind)) {
+                            continue;
+                        }
+                        // cities 在 (q, kind) 下计数，忽略 city/loc 过滤。
+                        if (rowCity != null && !rowCity.isEmpty()) {
+                            cityCounts.merge(rowCity, 1, Integer::sum);
+                        }
+                        if (city != null && !city.isEmpty() && !city.equals(rowCity)) {
+                            continue;
+                        }
+                        if (loc == 1 && lat == null) continue;
+                        if (loc == 2 && !((rowCity == null || rowCity.isEmpty())
+                                && lat == null)) {
+                            continue;
+                        }
+                        res.total++;
+                        if (res.hits.size() < limit) {
+                            FsSearchHit h = new FsSearchHit();
+                            h.relPath = relPath;
+                            h.kind = rowKind;
+                            h.takenAt = takenAt;
+                            h.city = rowCity;
+                            h.snippet = snippets.get(id);
+                            res.hits.add(h);
+                        }
+                    }
+                }
+            }
+            List<Map.Entry<String, Integer>> sorted =
+                    new ArrayList<>(cityCounts.entrySet());
+            sorted.sort((a, b) -> b.getValue().compareTo(a.getValue()));
+            for (Map.Entry<String, Integer> e : sorted) {
+                if (res.cities.size() >= 30) break;
+                FsCityCount cc = new FsCityCount();
+                cc.city = e.getKey();
+                cc.count = e.getValue();
+                res.cities.add(cc);
+            }
+            return res;
+        }
+
+        private static PhotoMeta toPhotoMeta(ResultSet rs) throws SQLException {
+            PhotoMeta pm = new PhotoMeta();
+            pm.fileId = rs.getLong("file_id");
+            long ta = rs.getLong("taken_at");
+            pm.takenAt = rs.wasNull() ? null : ta;
+            double la = rs.getDouble("lat");
+            pm.lat = rs.wasNull() ? null : la;
+            double lo = rs.getDouble("lon");
+            pm.lon = rs.wasNull() ? null : lo;
+            pm.city = rs.getString("city");
+            pm.camera = rs.getString("camera");
+            int w = rs.getInt("width");
+            pm.width = rs.wasNull() ? null : w;
+            int h = rs.getInt("height");
+            pm.height = rs.wasNull() ? null : h;
+            int o = rs.getInt("orientation");
+            pm.orientation = rs.wasNull() ? null : o;
+            return pm;
+        }
     }
 }
