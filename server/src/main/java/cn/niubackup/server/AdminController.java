@@ -7,6 +7,7 @@ import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.jdbc.support.GeneratedKeyHolder;
 import org.springframework.jdbc.support.KeyHolder;
 import org.springframework.security.crypto.bcrypt.BCryptPasswordEncoder;
+import org.springframework.transaction.annotation.Transactional;
 import org.springframework.web.bind.annotation.*;
 
 import java.sql.PreparedStatement;
@@ -45,6 +46,9 @@ public class AdminController {
         List<Map<String, Object>> rows = jdbc.queryForList(
                 "SELECT id, password_hash FROM admins WHERE username=?", username);
         if (rows.isEmpty() || !encoder.matches(password, (String) rows.get(0).get("password_hash"))) {
+            // Failed logins are audited too: a brute-force run against the
+            // admin login must be visible in the audit trail, not invisible.
+            audit(username, "admin_login_failed", "admin:" + username, "bad credentials");
             return ResponseEntity.status(HttpStatus.UNAUTHORIZED).body(Util.error("bad_credentials"));
         }
         long adminId = ((Number) rows.get(0).get("id")).longValue();
@@ -52,7 +56,20 @@ public class AdminController {
         jdbc.update("INSERT INTO admin_tokens(admin_id, token_hash, expires_at) VALUES (?,?,?)",
                 adminId, Util.sha256Hex(token),
                 Timestamp.from(Instant.now().plus(12, ChronoUnit.HOURS)));
+        audit(username, "admin_login", "admin:" + username, "login ok");
         return ResponseEntity.ok(Util.body("admin_token", token, "username", username));
+    }
+
+    /** Revoke the caller's own admin token (there was no way to end an admin session early). */
+    @PostMapping("/logout")
+    @Transactional
+    public ResponseEntity<?> logout(HttpServletRequest http) {
+        String admin = admin(http);
+        if (admin == null) return unauthorized();
+        String t = AuthResolver.bearer(http);
+        jdbc.update("UPDATE admin_tokens SET revoked=true WHERE token_hash=?", Util.sha256Hex(t));
+        audit(admin, "admin_logout", "admin:" + admin, "admin token revoked");
+        return ResponseEntity.ok(Util.body("ok", true));
     }
 
     @GetMapping("/users")
@@ -107,6 +124,7 @@ public class AdminController {
     }
 
     @PostMapping("/users/{id}/disable")
+    @Transactional
     public ResponseEntity<?> disable(HttpServletRequest http, @PathVariable("id") long userId) {
         String admin = admin(http);
         if (admin == null) return unauthorized();
@@ -118,6 +136,7 @@ public class AdminController {
     }
 
     @PostMapping("/users/{id}/enable")
+    @Transactional
     public ResponseEntity<?> enable(HttpServletRequest http, @PathVariable("id") long userId) {
         String admin = admin(http);
         if (admin == null) return unauthorized();
@@ -128,6 +147,7 @@ public class AdminController {
     }
 
     @PostMapping("/devices/{id}/revoke")
+    @Transactional
     public ResponseEntity<?> revokeDevice(HttpServletRequest http, @PathVariable("id") long deviceId) {
         String admin = admin(http);
         if (admin == null) return unauthorized();

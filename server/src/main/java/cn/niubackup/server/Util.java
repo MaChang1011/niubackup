@@ -49,6 +49,17 @@ public final class Util {
         }
     }
 
+    /**
+     * Constant-time comparison of a computed SHA-256 hex hash against a
+     * stored hash value (token/secret checks must not leak via timing).
+     */
+    public static boolean hashEquals(String computedHexHash, Object stored) {
+        if (computedHexHash == null || stored == null) return false;
+        return MessageDigest.isEqual(
+                computedHexHash.getBytes(StandardCharsets.UTF_8),
+                String.valueOf(stored).getBytes(StandardCharsets.UTF_8));
+    }
+
     public static Map<String, Object> body(Object... kv) {
         Map<String, Object> m = new LinkedHashMap<>();
         for (int i = 0; i + 1 < kv.length; i += 2) {

@@ -49,7 +49,12 @@ public class AuthResolver {
                 "SELECT * FROM devices WHERE token_hash=? AND NOT revoked", Util.sha256Hex(t));
         if (rows.isEmpty()) return null;
         Map<String, Object> d = rows.get(0);
-        jdbc.update("UPDATE devices SET last_seen_at=now() WHERE id=?", d.get("id"));
+        // device() runs on every authenticated request; writing last_seen
+        // unconditionally would turn plain reads into write transactions,
+        // so refresh it at most once per 5 minutes per device.
+        jdbc.update("UPDATE devices SET last_seen_at=now() WHERE id=? " +
+                "AND (last_seen_at IS NULL OR last_seen_at < now() - interval '5 minutes')",
+                d.get("id"));
         return d;
     }
 

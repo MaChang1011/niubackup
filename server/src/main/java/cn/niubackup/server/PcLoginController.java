@@ -5,7 +5,12 @@ import org.springframework.http.HttpStatus;
 import org.springframework.http.ResponseEntity;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.transaction.annotation.Transactional;
+import org.springframework.transaction.interceptor.TransactionAspectSupport;
 import org.springframework.web.bind.annotation.*;
+
+import com.fasterxml.jackson.core.JsonProcessingException;
+import com.fasterxml.jackson.core.type.TypeReference;
+import com.fasterxml.jackson.databind.ObjectMapper;
 
 import java.sql.Timestamp;
 import java.time.Instant;
@@ -35,6 +40,7 @@ public class PcLoginController {
 
     private static final long TICKET_TTL_SECONDS = 120;
     private static final long REFRESH_TTL_DAYS = 30;
+    private static final ObjectMapper JSON = new ObjectMapper();
 
     private final JdbcTemplate jdbc;
     private final AuthResolver auth;
@@ -82,7 +88,7 @@ public class PcLoginController {
         if (t == null) {
             return ResponseEntity.status(HttpStatus.NOT_FOUND).body(Util.error("ticket_not_found"));
         }
-        if (!Util.sha256Hex(secret).equals(t.get("secret_hash"))) {
+        if (!Util.hashEquals(Util.sha256Hex(secret), t.get("secret_hash"))) {
             return ResponseEntity.status(HttpStatus.FORBIDDEN).body(Util.error("bad_secret"));
         }
         String status = String.valueOf(t.get("status"));
@@ -146,7 +152,7 @@ public class PcLoginController {
             return ResponseEntity.status(HttpStatus.NOT_FOUND).body(Util.error("ticket_not_found"));
         }
         String secret = Util.str(req, "secret");
-        if (secret == null || !Util.sha256Hex(secret).equals(t.get("secret_hash"))) {
+        if (secret == null || !Util.hashEquals(Util.sha256Hex(secret), t.get("secret_hash"))) {
             return ResponseEntity.status(HttpStatus.FORBIDDEN).body(Util.error("bad_secret"));
         }
         if (!"pending".equals(String.valueOf(t.get("status")))) {
@@ -168,6 +174,13 @@ public class PcLoginController {
         // own row with a fresh token — no new number, no slot reclaim.
         // Without one, the pre-uuid behavior applies: reclaim the single
         // PC slot, then insert a fresh row.
+        // Serialize PC registrations per account (same lock as
+        // DeviceController.register): the slot count / reclaim / insert
+        // below must not race a concurrent approve or registration.
+        // (The licenses row is created with the account, so it exists.)
+        Map<String, Object> license = jdbc.queryForMap(
+                "SELECT * FROM licenses WHERE user_id=? FOR UPDATE", userId);
+
         String uuid = DeviceUpsert.cleanUuid((String) t.get("device_uuid"));
         long deviceId;
         String deviceToken;
@@ -187,7 +200,6 @@ public class PcLoginController {
             deviceId = reused.deviceId;
             deviceToken = reused.deviceToken;
         } else {
-            Map<String, Object> license = jdbc.queryForMap("SELECT * FROM licenses WHERE user_id=?", userId);
             int cap = ((Number) license.get("max_pcs")).intValue();
             Integer count = jdbc.queryForObject(
                     "SELECT count(*) FROM devices WHERE user_id=? AND kind='pc' AND NOT revoked",
@@ -210,15 +222,30 @@ public class PcLoginController {
                 userId, Util.sha256Hex(refresh), "refresh",
                 Timestamp.from(Instant.now().plus(REFRESH_TTL_DAYS, ChronoUnit.DAYS)));
 
-        String payload = "{\"account\":\"" + esc(account) + "\",\"user_id\":" + userId
-                + ",\"pc_device_id\":" + deviceId
-                + ",\"device_token\":\"" + esc(deviceToken)
-                + "\",\"refresh_token\":\"" + esc(refresh) + "\"}";
+        // The sealed payload is serialized with Jackson — hand-rolled JSON
+        // escaping silently produced invalid payloads for account names
+        // containing control characters.
+        String payload;
+        try {
+            payload = JSON.writeValueAsString(Util.body(
+                    "account", account,
+                    "user_id", userId,
+                    "pc_device_id", deviceId,
+                    "device_token", deviceToken,
+                    "refresh_token", refresh));
+        } catch (JsonProcessingException e) {
+            throw new IllegalStateException("cannot seal ticket payload", e);
+        }
         int n = jdbc.update(
                 "UPDATE pc_login_tickets SET status='approved', user_id=?, pc_device_id=?, payload=? WHERE id=? AND status='pending'",
                 userId, deviceId, payload, ticketId);
         if (n == 0) {
-            throw new IllegalStateException("ticket changed under approve");
+            // A concurrent approve of the same ticket won the flip. Answer
+            // the same conflict the status pre-check returns (not a 500),
+            // and roll back the device + refresh token minted above so the
+            // losing attempt leaves nothing behind.
+            TransactionAspectSupport.currentTransactionStatus().setRollbackOnly();
+            return ResponseEntity.status(HttpStatus.CONFLICT).body(Util.error("ticket_used"));
         }
         return ResponseEntity.ok(Util.body(
                 "ok", true,
@@ -235,48 +262,23 @@ public class PcLoginController {
 
     /** Parse the sealed payload JSON back into the claim response body. */
     private static Map<String, Object> claimBody(String payload) {
+        Map<String, Object> sealed;
+        try {
+            sealed = JSON.readValue(payload, new TypeReference<Map<String, Object>>() {
+            });
+        } catch (JsonProcessingException e) {
+            throw new IllegalStateException("cannot read sealed ticket payload", e);
+        }
         return Util.body(
                 "status", "approved",
-                "account", jsonStr(payload, "account"),
-                "user_id", jsonNum(payload, "user_id"),
-                "pc_device_id", jsonNum(payload, "pc_device_id"),
-                "device_token", jsonStr(payload, "device_token"),
-                "refresh_token", jsonStr(payload, "refresh_token"));
+                "account", sealed.get("account"),
+                "user_id", asLong(sealed.get("user_id")),
+                "pc_device_id", asLong(sealed.get("pc_device_id")),
+                "device_token", sealed.get("device_token"),
+                "refresh_token", sealed.get("refresh_token"));
     }
 
-    private static String jsonStr(String json, String key) {
-        String needle = "\"" + key + "\":\"";
-        int i = json.indexOf(needle);
-        if (i < 0) return null;
-        StringBuilder sb = new StringBuilder();
-        for (int j = i + needle.length(); j < json.length(); j++) {
-            char c = json.charAt(j);
-            if (c == '\\' && j + 1 < json.length()) {
-                sb.append(json.charAt(++j));
-            } else if (c == '"') {
-                break;
-            } else {
-                sb.append(c);
-            }
-        }
-        return sb.toString();
-    }
-
-    private static Long jsonNum(String json, String key) {
-        String needle = "\"" + key + "\":";
-        int i = json.indexOf(needle);
-        if (i < 0) return null;
-        int j = i + needle.length();
-        int k = j;
-        while (k < json.length() && (Character.isDigit(json.charAt(k)) || json.charAt(k) == '-')) k++;
-        try {
-            return Long.parseLong(json.substring(j, k));
-        } catch (NumberFormatException e) {
-            return null;
-        }
-    }
-
-    private static String esc(String s) {
-        return s == null ? "" : s.replace("\\", "\\\\").replace("\"", "\\\"");
+    private static Long asLong(Object v) {
+        return v instanceof Number n ? n.longValue() : null;
     }
 }

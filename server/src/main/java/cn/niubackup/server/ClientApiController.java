@@ -56,10 +56,20 @@ public class ClientApiController {
         }
         Map<String, Object> net = jdbc.queryForMap(
                 "SELECT network_name, network_secret FROM networks WHERE user_id=?", userId);
+        // pc_pubkey is a contract field for the Android client: it pins the
+        // PC's receipt-signing key at pairing time so receipt verification
+        // does not have to trust a key carried inside the receipt itself.
+        // The account's live PC (newest non-revoked pc device that carries
+        // a key); null when the account has no keyed PC yet.
+        List<Map<String, Object>> pcs = jdbc.queryForList(
+                "SELECT pc_pubkey FROM devices WHERE user_id=? AND kind='pc' AND NOT revoked " +
+                "AND pc_pubkey IS NOT NULL ORDER BY id DESC LIMIT 1", userId);
+        Object pcPubkey = pcs.isEmpty() ? null : pcs.get(0).get("pc_pubkey");
         return ResponseEntity.ok(Util.body(
                 "public_node", publicNode,
                 "network_name", net.get("network_name"),
-                "network_secret", net.get("network_secret")));
+                "network_secret", net.get("network_secret"),
+                "pc_pubkey", pcPubkey));
     }
 
     @GetMapping("/license")
@@ -93,10 +103,14 @@ public class ClientApiController {
         }
         List<Map<String, Object>> rows = jdbc.queryForList("SELECT * FROM devices WHERE id=?", deviceId);
         if (rows.isEmpty()) {
-            return ResponseEntity.ok(Util.body("valid", false, "reason", "device_not_found"));
+            // Same answer as a token mismatch: distinguishing "no such
+            // device" would hand out a device-existence oracle for the
+            // incrementing device ids. (Clients only branch on `valid`;
+            // the reason string is logged/displayed verbatim.)
+            return ResponseEntity.ok(Util.body("valid", false, "reason", "bad_token"));
         }
         Map<String, Object> d = rows.get(0);
-        if (!Util.sha256Hex(token).equals(d.get("token_hash"))) {
+        if (!Util.hashEquals(Util.sha256Hex(token), d.get("token_hash"))) {
             return ResponseEntity.ok(Util.body("valid", false, "reason", "bad_token"));
         }
         if (Boolean.TRUE.equals(d.get("revoked"))) {

@@ -12,6 +12,7 @@ import org.springframework.web.bind.annotation.RequestBody;
 import org.springframework.web.bind.annotation.RequestMapping;
 import org.springframework.web.bind.annotation.RestController;
 
+import java.nio.charset.StandardCharsets;
 import java.sql.Timestamp;
 import java.time.Instant;
 import java.time.temporal.ChronoUnit;
@@ -53,6 +54,11 @@ public class AuthController {
         if (account == null || account.length() < 3 || account.length() > 128
                 || password == null || password.length() < 8) {
             return ResponseEntity.badRequest().body(Util.error("invalid_input"));
+        }
+        // BCrypt silently truncates inputs past 72 BYTES — refuse longer
+        // passwords instead of letting the tail be ignored without a word.
+        if (password.getBytes(StandardCharsets.UTF_8).length > 72) {
+            return ResponseEntity.badRequest().body(Util.error("password_too_long"));
         }
         long userId;
         try {
@@ -103,13 +109,23 @@ public class AuthController {
     }
 
     @PostMapping("/refresh")
+    @Transactional
     public ResponseEntity<?> refresh(@RequestBody Map<String, Object> req) {
         String refresh = Util.str(req, "refresh_token");
         if (refresh == null) {
             return ResponseEntity.badRequest().body(Util.error("invalid_input"));
         }
+        // Atomic rotation: a single conditional UPDATE revokes the presented
+        // token and yields its owner. Two concurrent refreshes of the same
+        // token cannot both pass — the loser updates 0 rows — so a stolen
+        // refresh token can no longer race the legitimate client into a
+        // second live pair. Revoke + status check + issuePair commit or
+        // roll back together in this one transaction. (If the account turns
+        // out disabled, the presented token stays revoked: a disabled
+        // account's session is over either way, see session-persistence.)
         List<Long> rows = jdbc.queryForList(
-                "SELECT user_id FROM auth_tokens WHERE token_hash=? AND kind='refresh' AND NOT revoked AND expires_at > now()",
+                "UPDATE auth_tokens SET revoked=true WHERE token_hash=? AND kind='refresh' " +
+                "AND NOT revoked AND expires_at > now() RETURNING user_id",
                 Long.class, Util.sha256Hex(refresh));
         if (rows.isEmpty()) {
             return ResponseEntity.status(HttpStatus.UNAUTHORIZED).body(Util.error("invalid_refresh_token"));
@@ -119,8 +135,6 @@ public class AuthController {
         if (!"active".equals(status)) {
             return ResponseEntity.status(HttpStatus.FORBIDDEN).body(Util.error("user_disabled"));
         }
-        jdbc.update("UPDATE auth_tokens SET revoked=true WHERE token_hash=? AND kind='refresh'",
-                Util.sha256Hex(refresh));
         return ResponseEntity.ok(issuePair(userId));
     }
 

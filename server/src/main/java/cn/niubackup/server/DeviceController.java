@@ -5,6 +5,7 @@ import org.springframework.dao.DataIntegrityViolationException;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.ResponseEntity;
 import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.transaction.annotation.Transactional;
 import org.springframework.web.bind.annotation.*;
 
 import java.util.List;
@@ -38,6 +39,7 @@ public class DeviceController {
     }
 
     @PostMapping("/register")
+    @Transactional
     public ResponseEntity<?> register(HttpServletRequest http, @RequestBody Map<String, Object> req) {
         Long userId = auth.userId(http);
         if (userId == null) {
@@ -49,6 +51,15 @@ public class DeviceController {
         if (!"phone".equals(kind) && !"pc".equals(kind)) {
             return ResponseEntity.badRequest().body(Util.error("invalid_kind"));
         }
+        // Serialize registrations per account: holding the licenses row
+        // lock for the whole transaction makes the uuid upsert, the cap
+        // count and the insert atomic against concurrent registrations —
+        // a bare count-then-insert could overshoot max_phones / max_pcs.
+        // (The licenses row is created with the account, so it always
+        // exists here; locking it also serializes PcLoginController's
+        // approve path, which takes the same lock.)
+        Map<String, Object> license = jdbc.queryForMap(
+                "SELECT * FROM licenses WHERE user_id=? FOR UPDATE", userId);
         // Stable device identity (design §3.2): with a device_uuid the
         // registration is an upsert — same physical device, same row, fresh
         // token — regardless of how often it logs in. Without one, the
@@ -58,7 +69,6 @@ public class DeviceController {
             ResponseEntity<?> reused = tryUpsert(userId, kind, name, pubkey, uuid);
             if (reused != null) return reused;
         }
-        Map<String, Object> license = jdbc.queryForMap("SELECT * FROM licenses WHERE user_id=?", userId);
         int cap = ((Number) license.get("phone".equals(kind) ? "max_phones" : "max_pcs")).intValue();
         Integer count = jdbc.queryForObject(
                 "SELECT count(*) FROM devices WHERE user_id=? AND kind=? AND NOT revoked",
