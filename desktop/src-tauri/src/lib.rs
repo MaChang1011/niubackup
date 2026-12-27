@@ -595,7 +595,19 @@ fn restart_engine(app: AppHandle, state: State<ShellState>) -> Result<Endpoint, 
 fn open_path(path: String) -> Result<(), String> {
     #[cfg(target_os = "linux")]
     let mut cmd = {
-        let mut c = Command::new("xdg-open");
+        // 视频优先用 GNOME Showtime 打开：部分机器默认播放器是 mpv，
+        // pseudo-gui 模式下窗口可能不出现、只出声音，用户找不到在哪播。
+        let ext = std::path::Path::new(&path)
+            .extension()
+            .and_then(|e| e.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        let is_video = ["mp4", "mov", "mkv", "avi", "webm", "3gp", "m4v"].contains(&ext.as_str());
+        let mut c = if is_video {
+            Command::new("showtime")
+        } else {
+            Command::new("xdg-open")
+        };
         c.arg(&path);
         c
     };
@@ -611,11 +623,27 @@ fn open_path(path: String) -> Result<(), String> {
         c.arg(&path);
         c
     };
-    cmd.stdin(Stdio::null())
+    let spawned = cmd
+        .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
-        .spawn()
-        .map_err(|e| e.to_string())?;
+        .spawn();
+    if let Err(e) = spawned {
+        // showtime 不存在等情况回退系统默认打开方式。
+        #[cfg(target_os = "linux")]
+        {
+            Command::new("xdg-open")
+                .arg(&path)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .map_err(|e2| e2.to_string())?;
+            return Ok(());
+        }
+        #[cfg(not(target_os = "linux"))]
+        return Err(e.to_string());
+    }
     Ok(())
 }
 
