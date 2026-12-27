@@ -23,7 +23,7 @@
 
 - **UI 改动先改原型**：先更新 `docs/prototype/` 经用户批准，再写实现。这是用户定下的规矩（design first, code second）。
 - **编译纪律**：接收端（BackupReceiver.java + AccountLink.java + MeshSidecar.java + ControlApi.java + lib/java 共用的 Wire/Hash/MiniJson）一次 javac 编译；发送端 BackupSender.java **单独**编译（同样带入 lib/java 三件）。共用辅助类只此一份、勿再复制。NiuPcApp（Swing）已退休至 archive/，不再参与编译。细节见 `receiver/BUILD.md`。
-- **备份只许直连、查看/下载可走中转**：备份上传只走 p2p 直连（cost=1）；fs 模式（查看记录、下载回传、在线播放）允许中继（用户 2026-12-27 拍板）。
+- **备份只许直连、查看/下载可走中转**：备份上传默认只走 p2p 直连（cost=1），用户在 App 打开「允许中转备份」开关后可经中继（HELLO allow_relay=1，接收端放行）；fs 模式（查看记录、下载回传、在线播放）始终允许中继（用户 2026-12-27 拍板）。
 - **记录只在 PC**：文件级记录只存 PC 本地 SQLite；服务器只存账号、组网开通、计数级会话日志。禁止给服务器加任何含文件名/哈希的表。
 - **回执不可弱化**：手机删本地文件的依据是 PC 签名的 ECDSA P-256 逐文件回执；不要绕过或降级这套校验。
 - **动数据库先备份**：任何 schema/数据变更前先 pg_dump 留档（先例：`/opt/niubackup/db-backup-*.sql`）。

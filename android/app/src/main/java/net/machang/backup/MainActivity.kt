@@ -383,6 +383,7 @@ class MainActivity : Activity() {
                 ).apply {
                     // Feed the library page's local file index as the
                     // session runs (metadata / backed / receipt events).
+                    setAllowRelay(PcConn.allowRelayBackup(this@MainActivity))
                     setIndexSink(FileIndexDb.sink(this@MainActivity))
                 }
             } else {
@@ -589,6 +590,21 @@ class MainActivity : Activity() {
                 }
             }
             addView(autoBox, Ui.spaced(Ui.matchWrap(), 2, this@MainActivity))
+            val relayBox = CheckBox(this@MainActivity).apply {
+                text = "允许中转备份（打不通直连时经中转传，速度较慢）"
+                textSize = 13.5f
+                setTextColor(Ui.INK)
+                minHeight = Ui.dp(this@MainActivity, 44)
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                    buttonTintList = android.content.res.ColorStateList.valueOf(Ui.BRAND_600)
+                }
+                isChecked = PcConn.allowRelayBackup(this@MainActivity)
+                setOnCheckedChangeListener { _, checked ->
+                    PcConn.setAllowRelayBackup(this@MainActivity, checked)
+                    AppLog.log(if (checked) "已允许中转备份" else "已关闭中转备份（只走直连）")
+                }
+            }
+            addView(relayBox, Ui.spaced(Ui.matchWrap(), 2, this@MainActivity))
             val condRow = LinearLayout(this@MainActivity).apply {
                 orientation = LinearLayout.HORIZONTAL
                 setPadding(0, Ui.dp(this@MainActivity, 8), 0, 0)

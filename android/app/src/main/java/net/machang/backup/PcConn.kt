@@ -28,6 +28,14 @@ object PcConn {
 
     fun prefs(ctx: Context) = ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
 
+    /** 用户开关：允许备份走中转（默认关，只走直连）。 */
+    fun allowRelayBackup(ctx: Context): Boolean =
+        prefs(ctx).getBoolean("allow_relay_backup", false)
+
+    fun setAllowRelayBackup(ctx: Context, on: Boolean) {
+        prefs(ctx).edit().putBoolean("allow_relay_backup", on).apply()
+    }
+
     fun isAccountMode(ctx: Context): Boolean =
         SecureStore.get(ctx, SecureStore.KEY_DEVICE_TOKEN) != null
 

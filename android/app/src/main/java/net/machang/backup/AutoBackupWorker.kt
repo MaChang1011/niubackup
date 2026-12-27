@@ -62,14 +62,15 @@ class AutoBackupWorker(ctx: Context, params: WorkerParameters) :
         // direct -> Result.retry() lets WorkManager's backoff re-run the
         // work later instead of silently losing the whole day
         // (walkthrough #18).
+        val allowRelay = PcConn.allowRelayBackup(ctx)
         var directWaited = 0L
         var cost = EasyTierBridge.peerRouteCost(host)
-        while (cost != 1 && directWaited < DIRECT_WAIT_MS) {
+        while (!allowRelay && cost != 1 && directWaited < DIRECT_WAIT_MS) {
             delay(DIRECT_POLL_MS)
             directWaited += DIRECT_POLL_MS
             cost = EasyTierBridge.peerRouteCost(host)
         }
-        if (cost != 1) {
+        if (!allowRelay && cost != 1) {
             AppLog.log("自动备份重试: 等待直连超时 (cost=$cost)，稍后由系统退避重跑")
             return@withContext Result.retry()
         }
@@ -80,6 +81,7 @@ class AutoBackupWorker(ctx: Context, params: WorkerParameters) :
             IntSupplier { EasyTierBridge.peerRouteCost(host) }
         )
         // Keep the library page's local file index fed from auto sessions too.
+        client.setAllowRelay(allowRelay)
         client.setIndexSink(FileIndexDb.sink(ctx))
         BackupProgress.begin()
         val failures = try {

@@ -763,10 +763,10 @@ public class BackupReceiver {
             log("direct check: route unknown (client -1, easytier-cli unavailable/no peer) — allowing, logged");
         }
         if (relayWhy != null) {
-            if ("fs".equals(auth.mode)) {
+            if ("fs".equals(auth.mode) || MiniJson.num(json, "allow_relay", 0) == 1) {
                 // 查看记录/下载回传允许走中转（用户 2026-12-27 拍板）：
                 // fs 是只读小流量，备份上传仍只许直连。
-                log("direct check: " + relayWhy + " — RELAY ALLOWED for fs mode (view/download)");
+                log("direct check: " + relayWhy + " — RELAY ALLOWED (" + ("fs".equals(auth.mode) ? "fs view/download" : "user opted in to relay backup") + ")");
             } else if (allowRelay) {
                 log("direct check: " + relayWhy + " — RELAY ALLOWED by NB_ALLOW_RELAY=1 (dev override)");
             } else {

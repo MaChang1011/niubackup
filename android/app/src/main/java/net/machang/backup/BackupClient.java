@@ -200,6 +200,9 @@ public class BackupClient {
     private final String deviceId;
     private final String deviceToken;
     private final IntSupplier routeCostSupplier; // EasyTier peer cost to the PC; -1 = unknown
+    private boolean allowRelay; // user opt-in: backup may go over relay
+
+    public void setAllowRelay(boolean allowRelay) { this.allowRelay = allowRelay; }
 
     public BackupClient(Logger logger) {
         this(logger, null);
@@ -418,13 +421,13 @@ public class BackupClient {
             Wire.writeLine(out, "HELLO {\"version\":2,\"user_id\":\"" + MiniJson.esc(userId)
                     + "\",\"device_id\":\"" + MiniJson.esc(deviceId)
                     + "\",\"device_token\":\"" + MiniJson.esc(deviceToken)
-                    + "\",\"route_cost\":" + routeCost + ",\"mode\":\"backup\"}");
+                    + "\",\"route_cost\":" + routeCost + ",\"allow_relay\":" + (allowRelay ? 1 : 0) + ",\"mode\":\"backup\"}");
             String resp = Wire.readLine(in);
             if (resp == null || !resp.startsWith("HELLO_ACK")) {
                 logger.log("v2 握手被拒绝: " + resp);
                 return 1;
             }
-            logger.log("协议 v2 握手成功（直连 cost=" + routeCost + "）");
+            logger.log("协议 v2 握手成功（cost=" + routeCost + (routeCost >= 2 ? "，中转" : "，直连") + "）");
             if (batchCapable && MiniJson.num(resp, "batch", 0) == 1) {
                 boolean streamHash = streamCapable && MiniJson.num(resp, "streamhash", 0) == 1;
                 if (!streamHash && hs == null) hs = new HashSession(rootDir, files.size());
